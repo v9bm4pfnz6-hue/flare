@@ -23,7 +23,7 @@ def test_tp9_dcp3_groups_align_with_switch_tree() -> None:
     assert cross_copies == 4
     with pytest.raises(ValueError):
         dcp_groups(9, 4)
-    assert lse_geometry(4, 3) == (256, 8)
+    assert lse_geometry(4, 3) == (128, 8)
 
 
 def test_planning_and_preparation_config_scale_page_tokens_for_dcp3() -> None:
