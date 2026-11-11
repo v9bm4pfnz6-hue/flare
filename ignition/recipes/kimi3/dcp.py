@@ -24,6 +24,20 @@ RECORD_BYTES = 576
 # Earlier context positions a prefill layer gathers from every rank at once.
 CONTEXT_WINDOW = 131072
 
+# Topology-aligned 3-rank DCP groups on the 2+2+2+2+1 PCIe switch tree (TP ranks 0-3,8 on Left,
+# 4-7 on Right; PIX leaf pairs (0,1), (2,3), (4,5), (6,7) and single 8): Groups (0,1,8) and (4,5,6)
+# stay 100% within one switch subtree (zero cross-link traffic), and (2,3,7) keeps PIX pair (2,3).
+TP9_DCP3_GROUPS = ((0, 1, 8), (2, 3, 7), (4, 5, 6))
+
+
+def dcp_groups(world_size: int, dcp_size: int) -> tuple[tuple[int, ...], ...]:
+    """Partition `world_size` tensor-parallel ranks into disjoint `dcp_size` context-parallel groups."""
+    if type(world_size) is not int or type(dcp_size) is not int or dcp_size < 1 or world_size < dcp_size or world_size % dcp_size:
+        raise ValueError(f"dcp_size {dcp_size} must be a positive divisor of world_size {world_size}")
+    if world_size == 9 and dcp_size == 3:
+        return TP9_DCP3_GROUPS
+    return tuple(tuple(range(g * dcp_size, (g + 1) * dcp_size)) for g in range(world_size // dcp_size))
+
 
 @dataclass(frozen=True)
 class ContextShards:
@@ -211,6 +225,9 @@ class ContextParallel:
     selections: object = None
     paired_queries: object = None
     index_exchange: object = None
+    tp_shards: ContextShards | None = None
+    prefill_selections: object = None
+    dcp_group: object = None
 
 
 # Measured on the nine-GPU RTX PRO 6000 TP9 topology; every geometry matched 512x8 bitwise.
@@ -242,8 +259,26 @@ _LSE_GEOMETRY_BY_ROWS = {
 }
 
 
+_LSE_GEOMETRY_DCP3_BY_ROWS = {
+    1: (128, 8),
+    2: (128, 8),
+    3: (128, 16),
+    4: (256, 8),
+    5: (256, 8),
+    6: (256, 8),
+    8: (256, 16),
+    12: (256, 16),
+    16: (256, 16),
+    20: (256, 32),
+}
+
+
 def lse_geometry(rows, world):
     """Return the measured TP9 DCP LSE reduce-scatter launcher geometry."""
+    if world == 3:
+        if 21 <= rows <= 32:
+            return 256, 32
+        return _LSE_GEOMETRY_DCP3_BY_ROWS.get(rows, (256, 16))
     if world != 9:
         return 512, 8
     if 21 <= rows <= 32:

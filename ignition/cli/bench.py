@@ -148,7 +148,7 @@ def run(args):
         speculation=speculation(args, model, configuration), prefill_chunk=args.prefill_chunk_size,
         prefill_graph_capacities=args.prefill_graph_capacities,
         prefill_reduction=args.prefill_reduction, prefill_gather=args.prefill_gather,
-        context_parallel=context_parallel(args, model), stream_overlap=stream_overlap(args, model),
+        context_parallel=context_parallel(args, model), context_parallel_size=getattr(args, 'context_parallel_size', None), stream_overlap=stream_overlap(args, model),
         compile_workers=args.compile_workers, tuning_gpus=args.tuning_gpus,
         autotune_effort=args.autotune_effort, collective_tuning=args.collective_tuning, collective_ladder=args.collective_ladder,
         lock_gpu_clocks=args.lock_gpu_clocks, native_dense_activations=args.native_dense_activations,

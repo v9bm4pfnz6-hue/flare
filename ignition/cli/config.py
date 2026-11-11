@@ -23,7 +23,7 @@ _SECTIONS = {
     "defaults": {"model": str, "max_concurrency": int, "image_concurrency": int,
                  "speculative_token_capacity": int, "speculative_graph_budget": int, "speculative_method": str},
     "memory": {"reserve": str},
-    "preparation": {"compile_workers": int, "autotune_effort": str, "collective_tuning": str, "checkpoint_token_file": str, "force_moe_decode_a16": bool, "prefill_reduction": str, "prefill_gather": str},
+    "preparation": {"compile_workers": int, "autotune_effort": str, "collective_tuning": str, "checkpoint_token_file": str, "force_moe_decode_a16": bool, "prefill_reduction": str, "prefill_gather": str, "context_parallel_size": int},
     "prefix_cache": {"memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str,
                      "message_checkpoints": str},
     "paths": {"hub_cache": str, "kernel_cache": str, "package_cache": str, "export_staging": str,
@@ -43,6 +43,7 @@ _BUILT_IN = {
     "preparation.checkpoint_token_file": "~/.config/flare/agent.token",
     "preparation.prefill_reduction": "fp32-owner-packet",
     "preparation.prefill_gather": "kernel",
+    "preparation.context_parallel_size": None,
     "prefix_cache.memory": "", "prefix_cache.disk_limit": "", "prefix_cache.drain_on_shutdown": "", "prefix_cache.max_age": "off",
     "prefix_cache.message_checkpoints": "",
     "paths.hub_cache": "~/.cache/huggingface/hub", "paths.kernel_cache": "~/.cache/flare/kernels",
@@ -139,7 +140,7 @@ class Configuration:
             if key == "thinking_token_budget" and not 1 <= value <= 2**32 - 1:
                 raise UsageError(f"{path}: thinking_token_budget in [{section}] must be a positive 32-bit integer")
             if key in ("max_concurrency", "image_concurrency", "speculative_token_capacity",
-                       "speculative_graph_budget", "compile_workers") and value < 1:
+                       "speculative_graph_budget", "compile_workers", "context_parallel_size") and value < 1:
                 raise UsageError(f"{path}: {key} in [{section}] must be at least 1")
 
     def get(self, key: str, flag=None) -> Setting:

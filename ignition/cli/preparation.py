@@ -45,7 +45,7 @@ def resolve_model(configuration: Configuration, name: str | None) -> ResolvedMod
 def derive(configuration: Configuration, model: ResolvedModel, host: Host, *, gpus: str | None,
            concurrency: Setting, speculation: Speculation | None, prefill_chunk: int | None = None,
            prefill_graph_capacities: tuple[int, ...] | None = None,
-           context_parallel: bool = True, stream_overlap: bool = True, roce_ring: bool = False, roce_chain: bool = False,
+           context_parallel: bool = True, context_parallel_size: int | None = None, stream_overlap: bool = True, roce_ring: bool = False, roce_chain: bool = False,
            mixed_prefill: bool = False, prompt_logprobs: bool = False, expert_scale_compression: str | None = None,
            online_mxfp8: bool = False, language_model_only: bool = False,
            compile_workers: int | None = None, tuning_gpus: str | None = None, autotune_effort: str | None = None, collective_tuning: str | None = None, collective_ladder=None,
@@ -64,7 +64,7 @@ def derive(configuration: Configuration, model: ResolvedModel, host: Host, *, gp
         model.recipe, model.checkpoint, host.gpus, selected=None if gpus is None else planning.parse_gpus(gpus),
         concurrency=concurrency.value, reserve_bytes=configuration.reserve_bytes, speculation=speculation,
         prefill_chunk=prefill_chunk, prefill_graph_capacities=prefill_graph_capacities,
-        context_parallel=context_parallel, stream_overlap=stream_overlap, roce_ring=roce_ring, roce_chain=roce_chain,
+        context_parallel=context_parallel, context_parallel_size=context_parallel_size_setting(configuration, model, context_parallel_size, enabled=context_parallel), stream_overlap=stream_overlap, roce_ring=roce_ring, roce_chain=roce_chain,
         mixed_prefill=mixed_prefill, prompt_logprobs=prompt_logprobs, expert_scale_compression=expert_scale_compression,
         image_concurrency=image_capacity_setting(configuration, model, image_concurrency),
         online_mxfp8=online_mxfp8, language_model_only=language_model_only, mla_compute_mode=mla_compute_mode,
@@ -165,7 +165,23 @@ def context_parallel(args, model: ResolvedModel) -> bool:
     """
     if args.no_context_parallel and not any(costs.page_tokens for costs in model.recipe.ranks.values()):
         raise UsageError(f"--no-context-parallel: {model.checkpoint.alias} does not shard attention context")
+    if args.no_context_parallel and getattr(args, 'context_parallel_size', None) not in (None, 1):
+        raise UsageError("--context-parallel-size cannot exceed 1 with --no-context-parallel")
     return not args.no_context_parallel
+
+
+def context_parallel_size_setting(configuration: Configuration, model: ResolvedModel, flag: int | None = None,
+                                  *, enabled: bool = True) -> int | None:
+    value = configuration.get('preparation.context_parallel_size', flag).value
+    if value is None:
+        return None
+    if type(value) is not int or value < 1:
+        raise UsageError("--context-parallel-size must be a positive integer")
+    if not enabled and value != 1:
+        raise UsageError("--context-parallel-size cannot exceed 1 with --no-context-parallel")
+    if value > 1 and not any(costs.page_tokens for costs in model.recipe.ranks.values()):
+        raise UsageError(f"--context-parallel-size: {model.checkpoint.alias} does not shard attention context")
+    return value
 
 
 def stream_overlap(args, model: ResolvedModel) -> bool:

@@ -174,14 +174,38 @@ def create_head_exchange(group, device, *, max_rows, heads, head_dim, query_head
         total_heads=heads, head_dim=head_dim, query_head_dim=query_head_dim, stream_affine=False, ipc=ipc)
 
 
-def _tuning_results(contributions):
-    """Forward finalist shards in rank order and select ordinary race winners."""
+def _validate_subgroup_partition(control_ranks, per_rank_groups, label):
+    """Validate that per-rank group tuples either all equal control_ranks or partition it cleanly."""
+    normalized = tuple(tuple(g) for g in per_rank_groups)
+    if all(g == control_ranks for g in normalized):
+        return
+    by_rank = dict(zip(control_ranks, normalized, strict=True))
+    seen = set()
+    covered = []
+    for rk, grp in by_rank.items():
+        if rk not in grp or len(set(grp)) != len(grp) or not set(grp).issubset(by_rank):
+            raise ValueError(f"{label} requires the complete control group or a disjoint partition of it")
+        if any(by_rank[member] != grp for member in grp):
+            raise ValueError(f"{label} subgroup membership disagrees across ranks: {by_rank}")
+        if grp not in seen:
+            seen.add(grp)
+            covered.extend(grp)
+    if len(covered) != len(control_ranks) or set(covered) != set(control_ranks):
+        raise ValueError(f"{label} subgroups do not partition {control_ranks}: {sorted(seen)}")
+
+
+def _tuning_results(contributions, *, local_rank=None):
+    """Forward finalist shards in rank order and select ordinary race winners (per subgroup when partitioned)."""
     races = {}
     for item in contributions:
-        races.setdefault(item.key, []).append(item)
+        grp = getattr(item, 'ranks', None)
+        grp_key = None if grp is None else tuple(grp)
+        races.setdefault((item.key, grp_key), []).append(item)
     results = []
-    for key in sorted(races):
-        members = races[key]
+    for (key, grp_ranks) in sorted(races, key=lambda pair: (pair[0], () if pair[1] is None else pair[1])):
+        if local_rank is not None and grp_ranks is not None and local_rank not in grp_ranks:
+            continue
+        members = races[(key, grp_ranks)]
         policy = getattr(members[0], "finalist_policy", None)
         if any(getattr(item, "finalist_policy", None) != policy for item in members):
             raise ValueError("sharded finalist policies differ across ranks")
@@ -218,6 +242,7 @@ class CollectivePreparation:
         # Each rank's host, in group order; ranks on one host share its CPUs and CUDA IPC.
         self.hosts = tuple(hosts)
         self.local_ranks = self.hosts.count(host_identity())
+        self._authorized_subgroups = set()
 
     @property
     def spans_hosts(self):
@@ -267,15 +292,25 @@ class CollectivePreparation:
             return None
         if all(item[1] is not None for item in states):
             values = tuple(item[1] for item in states)
-            if any(item.ranks != self.ranks for item in values):
-                raise ValueError("collective tuning requires the complete control group")
-            return values
+            sig = lambda v: (getattr(v, 'key', None), getattr(v, 'step', None))
+            if any(sig(item) != sig(values[0]) for item in values[1:]):
+                raise RuntimeError(f"collective tuning steps differ across ranks: {values}")
+            _validate_subgroup_partition(self.ranks, (item.ranks for item in values), "collective tuning")
+            own_ranks = tuple(progress.ready_collective_tuning.ranks)
+            if own_ranks == self.ranks:
+                return values
+            by_rank = dict(zip(self.ranks, values, strict=True))
+            return tuple(by_rank[rk] for rk in own_ranks)
         states = [item[0] for item in states]
-        if any(state != states[0] for state in states[1:]):
+        keys_only = [tuple(k for k, _ in st) for st in states]
+        if any(ks != keys_only[0] for ks in keys_only[1:]):
             raise RuntimeError(f"collective preparation declarations differ across ranks: {states}")
-        key, ranks = states[0][0]
-        if tuple(ranks) != self.ranks:
-            raise ValueError("collective preparation requires the complete control group")
+        _validate_subgroup_partition(self.ranks, (st[0][1] for st in states), "collective preparation")
+        key = states[0][0][0]
+        for st in states:
+            grp = tuple(st[0][1])
+            if grp != self.ranks:
+                self._authorized_subgroups.add((key, grp))
         return key
 
     def prepare(self, session, requests, *, progress=None, autotune=None):
@@ -317,9 +352,17 @@ class CollectivePreparation:
                     raise RuntimeError("a rank finished before its peer's collective declaration")
                 authorization = {"collective_key": None}
                 if all(item[5] is not None for item in states):
-                    if any(item[5].ranks != self.ranks for item in states):
-                        raise ValueError("collective tuning requires the complete control group")
-                    authorization = {"collective_tuning": tuple(item[5] for item in states)}
+                    values = tuple(item[5] for item in states)
+                    sig = lambda v: (getattr(v, 'key', None), getattr(v, 'step', None))
+                    if any(sig(v) != sig(values[0]) for v in values[1:]):
+                        raise RuntimeError(f"collective tuning steps differ across ranks: {values}")
+                    _validate_subgroup_partition(self.ranks, (v.ranks for v in values), "collective tuning")
+                    if all(tuple(v.ranks) == self.ranks for v in values):
+                        authorization = {"collective_tuning": values}
+                    else:
+                        by_rank = dict(zip(self.ranks, values, strict=True))
+                        own_ranks = tuple(state.ready_collective_tuning.ranks)
+                        authorization = {"collective_tuning": tuple(by_rank[rk] for rk in own_ranks)}
                     continue
                 if all(item[3] is not None for item in states):
                     # Each rank reconciles every rank's cached selections, rank zero's first.
@@ -337,16 +380,23 @@ class CollectivePreparation:
                                 differences[rank] = {"missing": len(missing), "extra": len(extra),
                                                      "examples": sorted(missing | extra)[:2]}
                         raise RuntimeError(f"tuning races differ across ranks: counts={counts}, differences={differences}")
-                    results = _tuning_results(contribution for item in states for contribution in item[4])
+                    all_contribs = [contribution for item in states for contribution in item[4]]
+                    has_sub = any(getattr(c, 'ranks', None) is not None and tuple(c.ranks) != self.ranks for c in all_contribs)
+                    own_rk = dist.get_rank() if (has_sub and dist.is_initialized()) else None
+                    results = _tuning_results(all_contribs, local_rank=own_rk)
                     authorization = {"tuning": results[0] if len(results) == 1 else results}
                     continue
                 ready = [item[1] for item in states]
                 if all(ready):
-                    if any(item != ready[0] for item in ready[1:]):
+                    keys_only = [tuple(k for k, _ in st) for st in ready]
+                    if any(ks != keys_only[0] for ks in keys_only[1:]):
                         raise RuntimeError(f"collective preparation declarations differ across ranks: {ready}")
-                    key, ranks = ready[0][0]
-                    if tuple(ranks) != self.ranks:
-                        raise ValueError("collective preparation requires the complete control group")
+                    _validate_subgroup_partition(self.ranks, (st[0][1] for st in ready), "collective preparation")
+                    key = ready[0][0][0]
+                    for st in ready:
+                        grp = tuple(st[0][1])
+                        if grp != self.ranks:
+                            self._authorized_subgroups.add((key, grp))
                     authorization = {"collective_key": key}
                 elif all(item[1] or item[3] is not None or item[4] or item[5] is not None for item in states):
                     pending = {
@@ -371,6 +421,7 @@ class CollectivePreparation:
             raise
 
     def barrier(self, key, ranks):
-        if tuple(ranks) != self.ranks:
+        ranks = tuple(ranks)
+        if ranks != self.ranks and (key, ranks) not in self._authorized_subgroups:
             raise ValueError(f"collective {key!r} does not span its control group")
         dist.monitored_barrier(group=self.group, timeout=self.timeout, wait_all_ranks=True)

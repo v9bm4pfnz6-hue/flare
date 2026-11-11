@@ -254,6 +254,9 @@ def _preparation_arguments(running, *, model_default="defaults.model"):
     advanced.add_argument("--no-context-parallel", action="store_true",
                           help="keep each rank's attention context whole instead of sharding it across"
                                " tensor-parallel ranks; fewer cached tokens (default: the recipe's)")
+    advanced.add_argument("--context-parallel-size", type=int, metavar="N",
+                          help="decode context-parallel subgroup size dividing the tensor-parallel world"
+                               " (e.g. 3 on TP9; default: full tensor-parallel world)")
     advanced.add_argument("--no-stream-overlap", action="store_true",
                           help="run every concurrent branch (shared experts, projection chains, query chains)"
                                " serially on the main stream, to diagnose scheduling-dependent faults; slower"

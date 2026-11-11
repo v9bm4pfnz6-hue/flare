@@ -128,8 +128,9 @@ class PreparationConfig:
     # latent and router shards of a graph that reduces on the copy-engine ring over that ring when
     # a rank's segment is at least half a mebibyte: the same bytes, through the channel's scratch.
     prefill_gather: str = "kernel"
-    # Ranks share each page's context (decode context parallel over every rank, KV interleave 1).
+    # Ranks share each page's context (decode context parallel over every rank or a subgroup, KV interleave 1).
     context_parallel: bool = True
+    context_parallel_size: int | None = None
     # The MoonViT encoder and its graphs prepare beside the text model unless the plan serves text only.
     vision: bool = True
 
@@ -162,6 +163,12 @@ class PreparationConfig:
         if (len(self.devices) not in (8, 9, 16) or len(set(self.devices)) != len(self.devices)
                 or any(d < 0 for d in self.devices)):
             raise ValueError("Kimi preparation requires eight, nine or sixteen distinct GPUs")
+        if self.context_parallel_size is not None:
+            dcp = self.context_parallel_size
+            if type(dcp) is not int or dcp < 1 or len(self.devices) % dcp != 0:
+                raise ValueError("Kimi context_parallel_size must be a positive divisor of the GPU count")
+            if not self.context_parallel and dcp != 1:
+                raise ValueError("context_parallel_size cannot exceed 1 when context_parallel is False")
         request_capacity(self.max_active)
         if self.drafting:
             if not self.speculative_widths or not set(self.speculative_widths) <= set(range(1, 9)):
@@ -196,9 +203,17 @@ class PreparationConfig:
         return self.draft_checkpoint is not None
 
     @property
+    def dcp_world(self) -> int:
+        if not self.context_parallel:
+            return 1
+        if self.context_parallel_size is not None:
+            return self.context_parallel_size
+        return len(self.devices)
+
+    @property
     def page_tokens(self):
         """Global positions per KV page: PAGE_TOKENS local records on each rank that shares the context."""
-        return PAGE_TOKENS * (len(self.devices) if self.context_parallel else 1)
+        return PAGE_TOKENS * self.dcp_world
 
     @property
     def preparation_pages(self):
@@ -252,7 +267,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, online_mxfp8=config.online_mxfp8,
                                     draft_checkpoint=config.draft_checkpoint, peers=peers,
                                     vision=config.vision, draft_head_quantization=config.draft_head_quantization,
-                                    index_partitioning=config.context_parallel,
+                                    index_partitioning=(config.dcp_world > 1 and config.dcp_world == shard.world_size),
                                     weight_storage=package_storage.packed_weights())
         if weights.config.model_type == "kimi_k31":
             from ignition.recipes.kimi31.recipe import RECIPE
@@ -371,30 +386,50 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
             heads=shard.world_size, head_dim=local_latent + 2 * local_router,
             ipc=package_storage.peer_storage) if shard.world_size == 9 else None)
         context = None
-        if config.context_parallel and shard.world_size > 1:
-            from .dcp import RECORD_BYTES, ContextParallel, ContextShards
+        dcp_world = config.dcp_world
+        if dcp_world > 1 and shard.world_size > 1:
+            import torch.distributed as dist
+            from .dcp import RECORD_BYTES, ContextParallel, ContextShards, dcp_groups
             from .dsa import SELECTION_ROWS, TOPK
 
-            # Decode and verification gather every rank's absorbed E4M3 query heads and combine latent outputs.
-            heads = padded_width(text["num_attention_heads"], shard.world_size) * shard.world_size
+            if dcp_world == shard.world_size:
+                dcp_group, dcp_rank = group, rank
+            else:
+                dcp_group, dcp_rank = None, 0
+                for grp in dcp_groups(shard.world_size, dcp_world):
+                    pg = dist.new_group(ranks=list(grp), timeout=coordinator.timeout, backend='gloo')
+                    if rank in grp:
+                        dcp_group = pg
+                        dcp_rank = grp.index(rank)
+                assert dcp_group is not None
+
+            # Decode and verification gather absorbed E4M3 query heads across the DCP subgroup and combine latent outputs.
+            heads = padded_width(text["num_attention_heads"], shard.world_size) * dcp_world
             sparse = "dsa" in weights.config.layers
             selection_rows = min(max_tokens, SELECTION_ROWS)
             draft_rows = (request_capacity(config.max_active) * config.draft_tokens
                           if isinstance(weights.config.draft, LatentDSparkConfig) and drafting else 0)
-            context = ContextParallel(ContextShards.on(rank, shard.world_size, device),
-                heads=create_head_exchange(group, device, max_rows=max(config.decode_tokens,
+            sub_dcp = dcp_world != shard.world_size
+            context = ContextParallel(ContextShards.on(dcp_rank, dcp_world, device),
+                heads=create_head_exchange(dcp_group, device, max_rows=max(config.decode_tokens,
                     selection_rows if sparse else 0, draft_rows), heads=heads, head_dim=512,
                                            query_head_dim=RECORD_BYTES, ipc=package_storage.peer_storage),
                 coordinator=coordinator,
-                peers=pool.share_pages(package_storage, group), slab=None,
+                peers=pool.share_pages(package_storage, dcp_group), slab=None,
                 prefill_layout="query_split" if sparse else "dcp",
-                index_peers=pool.share_pages(package_storage, group, suffix=".index") if sparse else None,
-                # Prefill gathers selected positions on this channel, and decode and verification the candidate
-                # scores of their rows: 2 * TOPK BF16 columns per rank either way.
-                selections=(create_all_gather_runtime(group, device,
+                index_peers=pool.share_pages(package_storage, dcp_group, suffix=".index") if sparse else None,
+                # Decode and verification exchange candidate scores across the DCP subgroup.
+                selections=(create_all_gather_runtime(dcp_group, device,
                     max_rows=max(selection_rows,
-                                 min(32, (config.prefill_chunk_size + shard.world_size - 1) // shard.world_size)),
-                    columns=2 * TOPK * shard.world_size, ipc=package_storage.peer_storage) if sparse else None))
+                                 0 if sub_dcp else min(32, (config.prefill_chunk_size + shard.world_size - 1) // shard.world_size)),
+                    columns=2 * TOPK * dcp_world, ipc=package_storage.peer_storage) if sparse else None),
+                # Query-sharded sparse prefill still splits query rows across all TP ranks while pulling context from dcp_group.
+                tp_shards=(ContextShards.on(rank, shard.world_size, device) if sub_dcp else None),
+                prefill_selections=(create_all_gather_runtime(group, device,
+                    max_rows=min(32, (config.prefill_chunk_size + shard.world_size - 1) // shard.world_size),
+                    columns=2 * TOPK * shard.world_size, ipc=package_storage.peer_storage)
+                    if sparse and sub_dcp else None),
+                dcp_group=dcp_group)
             from ignition.components.weights import OutputPartitionedBF16Weight
             if any(isinstance(layer["attention"].get("index_query"), OutputPartitionedBF16Weight)
                    for layer in weights.layers):
@@ -415,7 +450,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
         identity = hashlib.sha256(json.dumps({
             "config": weights.config.text, "headers": headers, "vision": weights.config.vision,
             "draft": None if not drafting else weights.config.draft.raw,
-            "world_size": shard.world_size, "contract": "kimi3.graph-inputs.v1"}, sort_keys=True).encode()).hexdigest()
+            "world_size": shard.world_size,
+            **({} if dcp_world == shard.world_size else {"dcp_world": dcp_world}),
+            "contract": "kimi3.graph-inputs.v1"}, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, collective_tuning=config.collective_tuning, collective_ladder=config.collective_ladder, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,

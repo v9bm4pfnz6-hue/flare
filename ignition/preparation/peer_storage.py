@@ -117,15 +117,17 @@ class PeerStorage(CudaRTLibrary):
             self.dynamic[region.address] = region
             self.owned[region.address] = region.extent
             payloads.append(self.cudaIpcGetMemHandleBytes(region.address))
-        ranks = [None] * self.storage.world
+        group_world = dist.get_world_size(group=group)
+        group_rank = dist.get_rank(group=group)
+        ranks = [None] * group_world
         dist.all_gather_object(ranks, payloads, group=group)
-        addresses = [[region.address] * self.storage.world for region in regions]
-        for rank, payloads in enumerate(ranks):
-            if len(payloads) != len(regions):
+        addresses = [[region.address] * group_world for region in regions]
+        for peer_idx, peer_payloads in enumerate(ranks):
+            if len(peer_payloads) != len(regions):
                 raise ValueError("ranks must share the same cache regions")
-            if rank != self.storage.rank:
-                for index, payload in enumerate(payloads):
-                    addresses[index][rank] = self.cudaIpcOpenMemHandleBytes(payload)
+            if peer_idx != group_rank:
+                for index, payload in enumerate(peer_payloads):
+                    addresses[index][peer_idx] = self.cudaIpcOpenMemHandleBytes(payload)
         return addresses
 
     def reset(self):

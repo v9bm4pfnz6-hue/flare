@@ -17,7 +17,7 @@ from ignition.preparation.collective_ladder import resolve as resolve_collective
 
 from . import display, environment
 
-from .preparation import (Host, collective_tuning_mode, compiler_workers, context_parallel, derive, fetch, image_capacity_setting, prefill_gather_mode, prefill_reduction_mode, resolve_model, speculation,
+from .preparation import (Host, collective_tuning_mode, compiler_workers, context_parallel, context_parallel_size_setting, derive, fetch, image_capacity_setting, prefill_gather_mode, prefill_reduction_mode, resolve_model, speculation,
                           stream_overlap, tuning_devices, tuning_effort)
 from .config import Configuration
 
@@ -195,7 +195,7 @@ def _export_hosts(args):
                          image_concurrency=image_capacity_setting(configuration, model, args.image_concurrency),
                          speculation=speculation(args, model, configuration), prefill_chunk=args.prefill_chunk_size,
                          prefill_graph_capacities=args.prefill_graph_capacities,
-                         context_parallel=context_parallel(args, model), stream_overlap=stream_overlap(args, model),
+                         context_parallel=context_parallel(args, model), context_parallel_size=context_parallel_size_setting(configuration, model, getattr(args, 'context_parallel_size', None), enabled=context_parallel(args, model)), stream_overlap=stream_overlap(args, model),
                          roce_ring=args.roce_ring, roce_chain=args.roce_chain,
                          mixed_prefill=args.mixed_prefill, prompt_logprobs=args.prompt_logprobs,
                          expert_scale_compression=args.expert_scale_compression,
@@ -280,7 +280,7 @@ def _prepare(args):
                       prefill_reduction=args.prefill_reduction, prefill_gather=args.prefill_gather,
                       speculation=speculation(args, model, configuration), prefill_chunk=args.prefill_chunk_size,
                          prefill_graph_capacities=args.prefill_graph_capacities,
-                      context_parallel=context_parallel(args, model), stream_overlap=stream_overlap(args, model),
+                      context_parallel=context_parallel(args, model), context_parallel_size=getattr(args, 'context_parallel_size', None), stream_overlap=stream_overlap(args, model),
                       roce_ring=args.roce_ring, roce_chain=args.roce_chain,
                       mixed_prefill=args.mixed_prefill, prompt_logprobs=args.prompt_logprobs,
                       expert_scale_compression=args.expert_scale_compression,
@@ -461,7 +461,7 @@ def debug_serve(args) -> int:
                          image_concurrency=image_capacity_setting(configuration, model, args.image_concurrency),
                          speculation=speculation(args, model, configuration), prefill_chunk=args.prefill_chunk_size,
                          prefill_graph_capacities=args.prefill_graph_capacities,
-                         context_parallel=context_parallel(args, model), stream_overlap=stream_overlap(args, model),
+                         context_parallel=context_parallel(args, model), context_parallel_size=context_parallel_size_setting(configuration, model, getattr(args, 'context_parallel_size', None), enabled=context_parallel(args, model)), stream_overlap=stream_overlap(args, model),
                          roce_ring=args.roce_ring, roce_chain=args.roce_chain,
                          cache_states=args.prefix_cache_states, mixed_prefill=args.mixed_prefill, prompt_logprobs=args.prompt_logprobs,
                          expert_scale_compression=args.expert_scale_compression, online_mxfp8=args.online_mxfp8,

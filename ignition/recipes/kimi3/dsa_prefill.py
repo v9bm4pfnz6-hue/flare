@@ -98,7 +98,10 @@ class PreparedGatheredDSA:
         self.query, self.residual, self.key_input, self.head_weights = query, residual, key_input, head_weights
         self.norm_weight, self.norm_bias, self.eps = weights["index_norm"], weights["index_bias"], eps
         rows, heads, _ = query.shape
-        world = context.shards.world
+        from ignition.components.weights import OutputPartitionedBF16Weight as _OPW
+        is_part = isinstance(weights['index_query'], _OPW)
+        self.select_shards = context.shards if is_part or getattr(context, 'tp_shards', None) is None else context.tp_shards
+        world = self.select_shards.world
         self.rows, self.world, self.heads = rows, world, heads
         self.local_rows = min(32, (rows + world - 1) // world)
         self.step = self.local_rows * world
@@ -169,9 +172,10 @@ class PreparedGatheredDSA:
             self.gather = None
             self.gathered = None
         else:
+            sel_rt = context.selections if is_part or getattr(context, 'prefill_selections', None) is None else context.prefill_selections
             self.gathered = zeros((self.local_rows, world * 2048), torch.int32)
             self.gather = PreparedAllGather(self.selected.view(torch.float32), self.gathered.view(torch.float32),
-                runtime=context.selections, session=session, coordinator=coordinator, name=name + ".selected_positions")
+                runtime=sel_rt, session=session, coordinator=coordinator, name=name + ".selected_positions")
         self.physical = zeros((self.step, 2048), torch.int32)
         self.counts = zeros((self.step,), torch.int32)
         self.offsets = torch.arange(self.step + 1, dtype=torch.int32, device=device)
@@ -186,8 +190,8 @@ class PreparedGatheredDSA:
             name=name + ".sparse_attention", workspace=workspace)
 
     def _select_slice(self, begin):
-        m, c = self.metadata, self.context
-        self.selected_rows.copy_(begin + self.row_ids + c.shards.owner)
+        m = self.metadata
+        self.selected_rows.copy_(begin + self.row_ids + self.select_shards.owner)
         safe = self.selected_rows.clamp_max(self.rows - 1)
         if self.partitioned:
             first = begin // self.world
