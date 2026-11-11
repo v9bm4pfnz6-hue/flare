@@ -217,8 +217,9 @@ class PreparationConfig:
 
     @property
     def preparation_pages(self):
-        """Back one prefill chunk and two boundary pages per request row."""
-        return -(-self.prefill_chunk_size // self.page_tokens) + 2 * request_capacity(self.max_active)
+        """Back at least 16,384 diagnostic context tokens, or one prefill chunk and two boundary pages per row."""
+        chunk_tokens = max(self.prefill_chunk_size, 16384)
+        return -(-chunk_tokens // self.page_tokens) + 2 * request_capacity(self.max_active)
 
     @property
     def tuning_state_rows(self):
