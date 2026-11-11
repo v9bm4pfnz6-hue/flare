@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Kimi prefill gather transport: the setting, and the shard gather's path over the copy-engine ring."""
+"""Kimi prefill gather transport: the setting, and the shard gather's path over the copy-engine ring.
+
+The ring path packs and unpacks its shards with Triton programs, so its cases run on CPU tensors in
+Triton's interpreter (tests/triton_interpreter.py): they cover the programs' indexing and masks and the
+order of packing, gathering, reading and release. The programs move 16-bit integers; that the device
+copies those bits unchanged is a property of the lowered programs these cases do not see.
+"""
 
 from types import SimpleNamespace
 
@@ -10,6 +16,7 @@ import torch
 
 from ignition.recipes.kimi3 import routing
 from ignition.recipes.kimi3.bootstrap import PreparationConfig
+from tests.triton_interpreter import interpreted, run_interpreted
 
 WORLD = 9
 
@@ -96,11 +103,19 @@ class _FakeRing:
         self.state = "idle"
 
 
+def test_ring_shard_gather_cases_in_triton_interpreter():
+    run_interpreted(__file__, WORLD, "test_shard_gather_packs_into_and_reads_from_the_ring_before_releasing_it")
+
+
+@interpreted
 @pytest.mark.parametrize("rank", range(WORLD))
 def test_shard_gather_packs_into_and_reads_from_the_ring_before_releasing_it(monkeypatch, rank):
     from ignition.components import collectives
 
-    rows, down, router, latent_width, experts = 512, 416, 104, 3584, 896
+    # The interpreter runs one program per row and slot, so the case keeps few rows and lowers the
+    # ring's size threshold, which the next test covers.
+    monkeypatch.setattr(routing, "RING_GATHER_MIN_BYTES", 0)
+    rows, down, router, latent_width, experts = 64, 416, 104, 3584, 896
     generator = torch.Generator().manual_seed(11)
     downs = torch.randn((WORLD, rows, down), generator=generator).to(torch.bfloat16)
     routers = torch.randn((WORLD, rows, router), generator=generator)
