@@ -165,48 +165,57 @@ def test_bounded_pull_context_and_index_context_match_reference():
 import torch
 from ignition.recipes.kimi3.dcp import _pull_context, _pull_index_context
 
-gen = torch.Generator().manual_seed(777)
-world, page_tokens, words = 9, 128, 144
-num_pages = 6
-caches = [torch.randint(-100000, 100000, (num_pages * page_tokens, words), generator=gen, dtype=torch.int32) for _ in range(world)]
-addrs = torch.tensor([c.data_ptr() for c in caches], dtype=torch.int64)
-table = torch.tensor([2, 0, 4, 1], dtype=torch.int32)
+# The pulls serve one owner rank per program (owner = program % WORLD), so a grid holds a whole number
+# of programs per owner: nine ranks sharing every page, and three ranks sharing a page within a subgroup.
+for world, grid in ((9, 18), (9, 9), (3, 6), (3, 12)):
+    gen = torch.Generator().manual_seed(777 + world + grid)
+    page_tokens, words = 128, 144
+    num_pages = 6
+    caches = [torch.randint(-100000, 100000, (num_pages * page_tokens, words), generator=gen, dtype=torch.int32) for _ in range(world)]
+    addrs = torch.tensor([c.data_ptr() for c in caches], dtype=torch.int64)
+    table = torch.tensor([2, 0, 4, 1], dtype=torch.int32)
 
-# 1. Empty cold window [0, 0] does nothing
-slab = torch.full((3000, words), -7, dtype=torch.int32)
-win_zero = torch.tensor([0, 0], dtype=torch.int64)
-_pull_context[(18,)](addrs, table, win_zero, slab, table.numel(), WORLD=world, PAGE=page_tokens, TOKENS=16, WORDS=words, WORD_BLOCK=256)
-assert torch.all(slab == -7)
+    # 1. An empty window copies nothing.
+    slab = torch.full((3000, words), -7, dtype=torch.int32)
+    win_zero = torch.tensor([0, 0], dtype=torch.int64)
+    _pull_context[(grid,)](addrs, table, win_zero, slab, table.numel(), WORLD=world, PAGE=page_tokens, WARP_TOKENS=4, WORDS=words)
+    assert torch.all(slab == -7)
 
-# 2. Arbitrary unaligned window [17, 1503]
-begin, end = 17, 1503
-win = torch.tensor([begin, end], dtype=torch.int64)
-slab = torch.full((3000, words), -7, dtype=torch.int32)
-_pull_context[(18,)](addrs, table, win, slab, table.numel(), WORLD=world, PAGE=page_tokens, TOKENS=16, WORDS=words, WORD_BLOCK=256)
-for t in range(begin, end):
-    owner = t % world
-    local = t // world
-    pg = int(table[min(local // page_tokens, table.numel() - 1)].item())
-    expected = caches[owner][pg * page_tokens + local % page_tokens]
-    assert torch.equal(slab[t - begin], expected), f"token {t} mismatch"
-assert torch.all(slab[end - begin :] == -7)
+    # 2. A window aligned to neither a rank nor a page, short enough for the four pages of every world.
+    begin, end = 17, min(1503, world * page_tokens * table.numel() - 5)
+    win = torch.tensor([begin, end], dtype=torch.int64)
+    slab = torch.full((3000, words), -7, dtype=torch.int32)
+    _pull_context[(grid,)](addrs, table, win, slab, table.numel(), WORLD=world, PAGE=page_tokens, WARP_TOKENS=4, WORDS=words)
+    for t in range(begin, end):
+        owner = t % world
+        local = t // world
+        pg = int(table[min(local // page_tokens, table.numel() - 1)].item())
+        expected = caches[owner][pg * page_tokens + local % page_tokens]
+        assert torch.equal(slab[t - begin], expected), f"world {world} grid {grid} token {t} mismatch"
+    assert torch.all(slab[end - begin :] == -7)
 
-# 3. _pull_index_context for End=0 and End=700
-idx_caches = [torch.randint(-100000, 100000, (num_pages * 2 * 64 * 33,), generator=gen, dtype=torch.int32) for _ in range(world)]
-idx_addrs = torch.tensor([c.data_ptr() for c in idx_caches], dtype=torch.int64)
-dest = torch.full((32 * 64 * 33,), -5, dtype=torch.int32)
-_pull_index_context[(16,)](idx_addrs, table, torch.tensor([0], dtype=torch.int64), dest, table.numel(), 32 * 64, WORLD=world, PAGE=page_tokens, ROWS=8)
-assert torch.all(dest == -5)
+    # 3. The index pull for an empty history and for a history ending inside a 64-key block.
+    idx_caches = [torch.randint(-100000, 100000, (num_pages * 2 * 64 * 33,), generator=gen, dtype=torch.int32) for _ in range(world)]
+    idx_addrs = torch.tensor([c.data_ptr() for c in idx_caches], dtype=torch.int64)
+    dest = torch.full((32 * 64 * 33,), -5, dtype=torch.int32)
+    _pull_index_context[(grid,)](idx_addrs, table, torch.tensor([0], dtype=torch.int64), dest, table.numel(), 32 * 64, WORLD=world, PAGE=page_tokens, WARP_TOKENS=4)
+    assert torch.all(dest == -5)
 
-end_idx = 700
-_pull_index_context[(16,)](idx_addrs, table, torch.tensor([end_idx], dtype=torch.int64), dest, table.numel(), 32 * 64, WORLD=world, PAGE=page_tokens, ROWS=8)
-for t in range(end_idx):
-    owner = t % world
-    local = t // world
-    pg = int(table[local // page_tokens].item())
-    ipg = pg * 2 + (local % page_tokens) // 64
-    src_k = ipg * (64 * 33) + (local % 64) * 32
-    dst_k = (t // 64) * (64 * 33) + (t % 64) * 32
-    assert torch.equal(dest[dst_k : dst_k + 32], idx_caches[owner][src_k : src_k + 32]), f"idx key {t}"
-    assert dest[(t // 64) * (64 * 33) + 64 * 32 + t % 64] == idx_caches[owner][ipg * (64 * 33) + 64 * 32 + local % 64], f"idx scale {t}"
+    end_idx = 700
+    _pull_index_context[(grid,)](idx_addrs, table, torch.tensor([end_idx], dtype=torch.int64), dest, table.numel(), 32 * 64, WORLD=world, PAGE=page_tokens, WARP_TOKENS=4)
+    written = torch.zeros_like(dest, dtype=torch.bool)
+    for t in range(end_idx):
+        owner = t % world
+        local = t // world
+        pg = int(table[local // page_tokens].item())
+        ipg = pg * 2 + (local % page_tokens) // 64
+        src_k = ipg * (64 * 33) + (local % 64) * 32
+        dst_k = (t // 64) * (64 * 33) + (t % 64) * 32
+        assert torch.equal(dest[dst_k : dst_k + 32], idx_caches[owner][src_k : src_k + 32]), f"world {world} grid {grid} idx key {t}"
+        scale_at = (t // 64) * (64 * 33) + 64 * 32 + t % 64
+        assert dest[scale_at] == idx_caches[owner][ipg * (64 * 33) + 64 * 32 + local % 64], f"world {world} grid {grid} idx scale {t}"
+        written[dst_k : dst_k + 32] = True
+        written[scale_at] = True
+    # Nothing beyond the keys and scales of the committed history is written.
+    assert torch.all(dest[~written] == -5), f"world {world} grid {grid} wrote outside the history"
 """)
