@@ -64,11 +64,13 @@ class ModelWeights:
                                for key, value in layer.items()})
                 del layer
         if vision:
-            from .vision import VisionWeights
+            from .vision import VisionWeights, encoder_shard
             # Preserve the replicated BF16 checkpoint path. Sharded vision uses
-            # packed MXFP8 projections and an unpartitioned attention schedule.
+            # packed MXFP8 projections and an unpartitioned attention schedule;
+            # a rank count that does not divide MoonViT's extents keeps the replicated encoder.
+            vision_shard = encoder_shard(shard, online_mxfp8)
             vision = pack(VisionWeights.load(manifest, device, progress=progress,
-                                        shard=shard if online_mxfp8 else None, online_mxfp8=online_mxfp8))
+                                        shard=vision_shard, online_mxfp8=vision_shard is not None))
         else:
             vision = None
         draft = None

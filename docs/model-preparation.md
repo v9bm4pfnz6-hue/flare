@@ -1065,7 +1065,11 @@ requires matching prepared weight layouts. Ordinary export reuses unchanged
 cached weight objects and writes the converted projections.
 
 `--language-model-only` omits image preparation; image support remains enabled
-when the flag is omitted. `--no-mtp` omits draft weights
+when the flag is omitted. With `--online-mxfp8`, eight and sixteen ranks partition
+MoonViT and store its projections as MXFP8. Nine ranks cannot partition its
+4,096-channel MLP into aligned shards, so each rank keeps the complete BF16
+encoder, computes every image feature locally, and publishes the columns of its
+padded hidden partition. `--no-mtp` omits draft weights
 and history; loading an existing package with `--mtp-draft-tokens 0` retains
 the prepared layout and selects ordinary execution.
 

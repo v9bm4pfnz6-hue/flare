@@ -15,7 +15,7 @@ from ignition.components.weights import DirectWeightLoader
 from ignition.preparation.scratch import GraphBufferPool
 from ignition.recipes.kimi3.vision import (
     HEAD_SIZE, HIDDEN, INTERMEDIATE, VISION_HEADS, PreparedVision, ProjectionGatherScratch, VisionScratch,
-    VisionWeights, head_range, projection_partitions,
+    VisionWeights, encoder_shard, head_range, partitions_evenly, projection_partitions,
 )
 
 
@@ -29,6 +29,43 @@ def test_head_partitions_cover_without_padding_or_replication(world):
         assert counts == [2] * 4 + [1] * 4
     if world == 16:
         assert counts == [1] * 12 + [0] * 4
+
+
+@pytest.mark.parametrize('world,even', ((1, True), (2, True), (4, True), (8, True), (16, True),
+                                        (3, False), (9, False), (12, False)))
+def test_projection_extents_divide_only_among_declared_rank_counts(world, even):
+    for rank in range(world):
+        shard = TensorParallelShard(rank, world)
+        assert partitions_evenly(shard) is even
+        if even:
+            assert all(projection_partitions(name, shard) is not None for name in (
+                'vision_tower.encoder.blocks.0.wo.weight', 'vision_tower.encoder.blocks.0.mlp.fc0.weight',
+                'vision_tower.encoder.blocks.0.mlp.fc1.weight', 'mm_projector.proj.2.weight'))
+        else:
+            with pytest.raises(ValueError, match='aligned rank partitions'):
+                VisionScratch.workspace_elements(256, shard)
+
+
+@pytest.mark.parametrize('rank,world,online_mxfp8,sharded', (
+    (0, 8, True, True), (7, 8, True, True), (15, 16, True, True), (0, 1, True, True),
+    (0, 8, False, False), (15, 16, False, False),
+    (0, 9, True, False), (8, 9, True, False), (4, 9, False, False)))
+def test_encoder_layout_follows_conversion_and_rank_count(rank, world, online_mxfp8, sharded):
+    shard = TensorParallelShard(rank, world)
+    assert encoder_shard(shard, online_mxfp8) == (shard if sharded else None)
+
+
+def test_nine_ranks_publish_disjoint_feature_columns_of_the_replicated_encoder():
+    # Each rank computes all 7,168 feature columns and keeps those of its padded hidden partition.
+    scratch = VisionScratch.allocate(256, 'cpu', shard=encoder_shard(TensorParallelShard(8, 9), True))
+    assert scratch.query.shape == (256, VISION_HEADS, HEAD_SIZE)
+    assert scratch.mlp_up.shape == (256, INTERMEDIATE)
+    assert scratch.output.shape == (64, HIDDEN)
+    ranges = [TensorParallelShard(rank, 9).padded_partition(HIDDEN, alignment=64) for rank in range(9)]
+    assert all(last - first == 832 for first, last in ranges)
+    valid = [column for first, last in ranges for column in range(first, min(last, HIDDEN))]
+    assert valid == list(range(HIDDEN))
+    assert ranges[8] == (6656, 7488)
 
 
 @pytest.mark.parametrize('world', (1, 8, 16))

@@ -34,6 +34,27 @@ def head_range(shard):
     return first, first + width + int(shard.rank < extra)
 
 
+def partitions_evenly(shard):
+    """Whether MoonViT's projection extents divide into this shard's aligned rank partitions.
+
+    The 4,096-channel MLP divides in 128-channel units and the 1,024-channel hidden state and
+    7,168-channel merger output in 64-channel units, which holds for 1, 2, 4, 8 and 16 ranks.
+    """
+    world = shard.world_size
+    return not (INTERMEDIATE % (world * 128) or 1024 % (world * 64) or HIDDEN % (world * 64))
+
+
+def encoder_shard(shard, online_mxfp8):
+    """The MoonViT partition prepared beside a decoder shard, or None for the replicated encoder.
+
+    Sharded vision stores packed MXFP8 projections and exchanges head and output-row partitions,
+    so it needs MXFP8 conversion and extents that divide among the ranks. Every other plan keeps
+    the complete BF16 encoder on each rank, which computes all features without an exchange; the
+    rank then publishes the columns of its padded hidden partition. Nine ranks take this layout.
+    """
+    return shard if online_mxfp8 and partitions_evenly(shard) else None
+
+
 def projection_partitions(name, shard):
     """Checkpoint row groups and columns for one MoonViT or merger projection."""
     first, last = head_range(shard)
