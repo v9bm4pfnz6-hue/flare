@@ -246,15 +246,16 @@ class PreparedGatheredDSA:
                 name=name + ".index.select", workspace=workspace)
             self.slice_selectors = None
         else:
-            # Share one immutable identity page table [local_rows, n_pages] across all layers.
-            const_pages = buffers.setdefault('const_pages', {})
+            # Every layer and graph of the rank reads one immutable identity page table [local_rows, n_pages].
+            # The context owns it: `buffers` is decoder scratch, which package export declares disposable and
+            # a native process restores zero-filled, and a zero table resolves every index page to page 0.
             n_idx_pages = context.index_slab.shape[0]
-            pkey = (self.local_rows, n_idx_pages)
-            if pkey not in const_pages:
+            pkey = ("index_identity_pages", self.local_rows, n_idx_pages)
+            if pkey not in context.constants:
                 pt = torch.arange(n_idx_pages, dtype=torch.int32, device=device)[None, :].repeat(self.local_rows, 1).contiguous()
                 record_numeric_tensor(pt)
-                const_pages[pkey] = pt
-            self.pages = const_pages[pkey]
+                context.constants[pkey] = pt
+            self.pages = context.constants[pkey]
             self.owned_q_bf16 = zeros((total_local_rows, 32, 128), torch.bfloat16)
             self.owned_q_fp8 = zeros((total_local_rows, 32, 128), torch.float8_e4m3fn)
             self.owned_scales = zeros((total_local_rows, 32), torch.float32)

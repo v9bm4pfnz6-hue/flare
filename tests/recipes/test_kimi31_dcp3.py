@@ -136,6 +136,82 @@ def test_dcp3_query_sharded_sparse_prefill_splits_over_nine_ranks() -> None:
                 assert p.gather.kwargs['runtime'] is pf_sel
 
 
+def test_dcp3_sparse_prefill_identity_pages_outlive_disposable_scratch() -> None:
+    """Package export stores nothing for decoder scratch and a native process restores it zero-filled.
+
+    The sliced selectors read one identity index page table per geometry in every layer and graph. A zero
+    table resolves every 64-key index page to page 0, so a prompt beyond 2,048 context tokens selects by the
+    keys of its first 64 positions. The context owns the table, outside every decoder buffer dictionary.
+    """
+    from unittest.mock import patch
+    import ignition.recipes.kimi3.dsa_prefill as dsap_mod
+    from ignition.preparation.disposable import storage_ranges
+    from ignition.recipes.kimi3.dcp import RECORD_BYTES, ContextParallel
+    from ignition.recipes.kimi3.decoder import DecoderStorage
+
+    class Dummy:
+        def __init__(self, *a, **k):
+            self.slots = torch.zeros((9, 64, 2048), dtype=torch.int32)
+            self.first_rank = 1
+            self.args = a
+            self.kwargs = k
+
+    weights = {
+        'index_query': torch.ones((32 * 128, 1536), dtype=torch.bfloat16),
+        'index_norm': torch.ones((128,), dtype=torch.bfloat16),
+        'index_bias': torch.zeros((128,), dtype=torch.bfloat16),
+    }
+    index_pages = 16
+    ctx = ContextParallel(
+        shards=ContextShards.on(0, 3, torch.device('cpu')),
+        heads=object(), coordinator=object(), peers=torch.zeros((3,), dtype=torch.int64),
+        slab=torch.zeros((1024, RECORD_BYTES), dtype=torch.float8_e4m3fn), prefill_layout='query_split',
+        index_peers=torch.zeros((3,), dtype=torch.int64),
+        index_slab=torch.zeros((index_pages, 64 * 132), dtype=torch.uint8),
+        selections=object(), tp_shards=ContextShards.on(0, 9, torch.device('cpu')), prefill_selections=object(),
+    )
+    ring9 = SimpleNamespace(world_size=9, gather_capacity=32 << 20)
+    # The dictionaries the decoder hands its sparse layers: scratch[kind]["selection"] (decoder.py, attention.py).
+    storage = DecoderStorage(scratch={}, hidden_columns=torch.zeros(1), latent_begin=torch.zeros(1))
+    buffers = storage.scratch.setdefault('dsa', {}).setdefault('selection', {})
+    prepared = []
+    with patch.object(dsap_mod, 'prepare_projection', Dummy), \
+         patch.object(dsap_mod, 'PreparedAllGather', Dummy), \
+         patch.object(dsap_mod, 'PreparedRingGather', Dummy), \
+         patch.object(dsap_mod, 'PreparedSparseIndexer', Dummy), \
+         patch.object(dsap_mod, 'PreparedDenseMLA', Dummy), \
+         patch.object(dsap_mod, 'declare', lambda *a, **k: None), \
+         patch.object(dsap_mod.glm_pool, 'plan_queries', lambda *a, **k: SimpleNamespace(request=lambda **kw: None)):
+        for rows in (512, 512, 128, 128):
+            meta = SimpleNamespace(starts=torch.zeros((1,), dtype=torch.int64), lengths=torch.tensor([rows]),
+                                   positions=torch.arange(rows, dtype=torch.int64), page_table=torch.zeros((1, 4), dtype=torch.int32))
+            prepared.append(dsap_mod.PreparedGatheredDSA(
+                weights, torch.zeros((rows, 1536), dtype=torch.bfloat16), torch.zeros((rows, 128), dtype=torch.bfloat16),
+                torch.zeros((rows, 32), dtype=torch.bfloat16), torch.zeros((rows, 11, RECORD_BYTES), dtype=torch.bfloat16),
+                torch.zeros((rows, 11, 512), dtype=torch.bfloat16), torch.zeros((rows,), dtype=torch.int64),
+                meta, torch.zeros((4, RECORD_BYTES), dtype=torch.float8_e4m3fn), torch.zeros((16, 64 * 132), dtype=torch.uint8),
+                context=ctx, session=object(), coordinator=object(), name=f't{rows}-{len(prepared)}', workspace=object(),
+                buffers=buffers, latent=torch.zeros((rows, RECORD_BYTES), dtype=torch.bfloat16), peers=ctx.peers,
+                index_peers=ctx.index_peers, eps=1e-6, gather_ring=ring9 if rows >= 256 else None))
+    disposable = dict(storage_ranges(storage.scratch_tensors()))
+    assert disposable
+    for p in prepared:
+        assert p.pages.dtype == torch.int32 and p.pages.is_contiguous()
+        assert torch.equal(p.pages, torch.arange(index_pages, dtype=torch.int32)[None].expand(p.local_rows, -1))
+        # Every sliced selector of the stage reads that table.
+        assert p.slice_selectors and all(selector.args[3] is p.pages for selector in p.slice_selectors)
+        # The stage's own execution buffers are scratch; the table is not.
+        assert p.owned_q_fp8.untyped_storage().data_ptr() in disposable
+        assert p.pages.untyped_storage().data_ptr() not in disposable
+    # One table per geometry: layers and graphs of equal slice rows share it, other slice rows do not.
+    assert prepared[0].local_rows == 16 and prepared[2].local_rows == 15
+    assert prepared[0].pages is prepared[1].pages and prepared[2].pages is prepared[3].pages
+    assert prepared[0].pages is not prepared[2].pages
+    assert all(p.pages is table for p in prepared for key, table in ctx.constants.items()
+               if key == ("index_identity_pages", p.local_rows, index_pages))
+    assert len(ctx.constants) == 2
+
+
 from tests.triton_interpreter import interpreted, run_interpreted
 
 

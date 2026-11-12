@@ -115,6 +115,25 @@ def record_numeric_tensor(tensor):
         registry.record(tensor)
 
 
+def disposable_numeric_ranges(numeric, disposable):
+    """Return the bytes that hold recorded numeric values inside storage declared disposable.
+
+    `numeric` holds half-open address intervals and `disposable` (address, size) pairs. Export stores
+    nothing for disposable storage and a native process restores it zero-filled, so a tensor in both
+    sets reaches every native process as zeros while the preparing process keeps reading its values.
+    """
+    declared = merge_ranges((address, address + size) for address, size in disposable)
+    result, index = [], 0
+    for start, end in merge_ranges(numeric):
+        while index < len(declared) and declared[index][1] <= start:
+            index += 1
+        other = index
+        while other < len(declared) and declared[other][0] < end:
+            result.append((max(start, declared[other][0]), min(end, declared[other][1])))
+            other += 1
+    return result
+
+
 def _triton_parameters(kernel):
     from triton.backends.nvidia.driver import expand_signature
     from triton.compiler import ASTSource

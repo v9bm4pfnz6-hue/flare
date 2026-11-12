@@ -169,6 +169,26 @@ def _publisher_metadata(publisher):
     return None if publisher is None else publisher.native_request
 
 
+def _report_disposable_numeric(storage, zero_ranges):
+    """Name recorded numeric tensors that the package would restore as zeros.
+
+    Storage declared disposable or allocated in the graph pool is not stored. A tensor recorded as
+    numeric there keeps its values in the preparing process only, so a direct-GPU run and the
+    exported package compute different results from the same graphs.
+    """
+    import sys
+
+    from .tensor_metadata import disposable_numeric_ranges
+
+    lost = disposable_numeric_ranges(storage.numeric_storage.ranges(), zero_ranges)
+    if lost:
+        spans = ", ".join(f"{start:#x}+{end - start}" for start, end in lost[:8])
+        print(f"WARNING: rank {storage.rank} export declares {sum(end - start for start, end in lost)} bytes of "
+              f"recorded numeric tensors disposable in {len(lost)} ranges; a native process restores them "
+              f"zero-filled: {spans}{', ...' if len(lost) > 8 else ''}", file=sys.stderr, flush=True)
+    return lost
+
+
 def export_model(prepared, images, storage, path, *, options, progress=None, publisher=None, bundle_only=False,
                  sources=False):
     """Hand captured handles and preparation metadata to the native exporter."""
@@ -189,6 +209,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         if not any(region.address <= address < region.address + region.extent for region in dynamic)]
     zero_ranges.extend((segment["address"], segment["total_size"])
                        for segment in storage.graph_pool.snapshot(include_traces=False))
+    _report_disposable_numeric(storage, zero_ranges)
     inactive = storage.unused_ranges()
     zero_ranges.extend((start, end - start) for start, end in inactive)
     transports = [runtime.native_description() for runtime in storage.transports]

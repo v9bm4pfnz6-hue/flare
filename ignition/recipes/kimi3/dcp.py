@@ -11,7 +11,7 @@ local records and combine the partial outputs by their log-sum-exp; prefill copi
 context from every rank's cache into a slab one window at a time and attends with this rank's heads only.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import triton
@@ -258,6 +258,11 @@ class ContextParallel:
     E4M3 context slab [window + chunk, 576]. Gathered sparse prefill instead uses
     full-context latent/index slabs and exchanges final selected positions;
     decode and verification retain context-sharded candidates and head/LSE exchange.
+
+    `constants` holds immutable tensors that the layers and graphs of one rank share,
+    keyed by role and geometry. The context owns them because package export declares
+    every tensor reachable from a decoder buffer dictionary disposable, and a native
+    process restores disposable storage zero-filled.
     """
 
     shards: ContextShards
@@ -276,6 +281,7 @@ class ContextParallel:
     tp_shards: ContextShards | None = None
     prefill_selections: object = None
     dcp_group: object = None
+    constants: dict = field(default_factory=dict, compare=False, repr=False)
 
 
 # Measured on the nine-GPU RTX PRO 6000 TP9 topology; every geometry matched 512x8 bitwise.
