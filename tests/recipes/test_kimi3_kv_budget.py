@@ -24,6 +24,21 @@ def test_prefill_backing_rounds_up_to_context_parallel_pages(chunk, pages):
     assert PreparationConfig(prefill_chunk_size=chunk).preparation_pages == pages
 
 
+@pytest.mark.parametrize("sharing,page_tokens,pages", [(None, 1152, 12), (9, 1152, 12), (3, 384, 51), (1, 128, 44)])
+def test_subgroup_sharing_backs_sixteen_thousand_positions_on_nine_ranks(sharing, page_tokens, pages):
+    """Only a proper subgroup of the ranks raises the backing above one chunk and the boundary pages."""
+    config = PreparationConfig(devices=tuple(range(9)), prefill_chunk_size=4608, max_active=4,
+                               context_parallel_size=sharing, vision=False)
+    assert config.page_tokens == page_tokens
+    assert config.preparation_pages == pages
+    subgroup = sharing == 3
+    assert (config.preparation_pages * page_tokens >= 16384) == subgroup
+    # A chunk above the floor keeps the one-chunk rule under subgroup sharing as well.
+    large = PreparationConfig(devices=tuple(range(9)), prefill_chunk_size=32768, context=65536, max_active=4,
+                              context_parallel_size=sharing, vision=False)
+    assert large.preparation_pages == -(-32768 // page_tokens) + 8
+
+
 @pytest.mark.parametrize("declared_context", [262144, 1048576])
 def test_recipe_preserves_declared_addressability_beyond_estimated_kv(monkeypatch, declared_context):
     from ignition.preparation import rank_group

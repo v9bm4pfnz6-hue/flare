@@ -217,9 +217,17 @@ class PreparationConfig:
 
     @property
     def preparation_pages(self):
-        """Back at least 16,384 diagnostic context tokens, or one prefill chunk and two boundary pages per row."""
-        chunk_tokens = max(self.prefill_chunk_size, 16384)
-        return -(-chunk_tokens // self.page_tokens) + 2 * request_capacity(self.max_active)
+        """Back one prefill chunk and two boundary pages per request row.
+
+        When a proper subgroup of the ranks shares each page, a page holds fewer global positions and
+        that rule backs less context than all-rank sharing does: 7,680 instead of 13,824 positions on
+        nine ranks with a 4,608-token chunk and four requests. `ignition debug-serve` serves from this
+        backing and rejects longer prompts, so the backing then covers at least 16,384 positions.
+        """
+        tokens = self.prefill_chunk_size
+        if 1 < self.dcp_world < len(self.devices):
+            tokens = max(tokens, 16384)
+        return -(-tokens // self.page_tokens) + 2 * request_capacity(self.max_active)
 
     @property
     def tuning_state_rows(self):
