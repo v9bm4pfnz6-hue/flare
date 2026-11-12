@@ -14,8 +14,8 @@ from ignition.components.parallel import TensorParallelShard
 from ignition.components.weights import DirectWeightLoader
 from ignition.preparation.scratch import GraphBufferPool
 from ignition.recipes.kimi3.vision import (
-    HEAD_SIZE, HIDDEN, INTERMEDIATE, VISION_HEADS, PreparedVision, ProjectionGatherScratch, VisionScratch,
-    VisionWeights, encoder_shard, head_range, partitions_evenly, projection_partitions,
+    HEAD_SIZE, HIDDEN, INTERMEDIATE, PATCH_CAPACITIES, VISION_HEADS, PreparedVision, ProjectionGatherScratch,
+    VisionInputs, VisionScratch, VisionWeights, encoder_shard, head_range, partitions_evenly, projection_partitions,
 )
 
 
@@ -144,6 +144,18 @@ def test_scratch_layout_and_pool_offsets_agree_on_all_ranks(world):
         smaller = scratch.rows(64)
         assert smaller.query.shape == (64, heads, HEAD_SIZE)
         assert smaller.activated.shape == (16, INTERMEDIATE // world)
+
+
+def test_largest_patch_capacity_bounds_image_inputs_and_replicated_workspace():
+    from ignition.recipes.kimi3.contract import VISION
+
+    assert PATCH_CAPACITIES == (256, 1024, 4096, 16384)
+    assert VISION['patch_capacities'][-1] == 16384 and VISION['patches_per_feature'] == 4
+    inputs = VisionInputs.allocate('cpu')
+    assert inputs.vision_pixel_values.shape == (16384, 588)
+    assert inputs.vision_merge_indices.shape == (4096, 4)
+    # The replicated encoder runs twelve heads and the complete MLP on each rank.
+    assert VisionScratch.workspace_elements(PATCH_CAPACITIES[-1]) == 16384 * 4608
 
 
 def test_sharded_workspace_is_bounded_by_merger_output():

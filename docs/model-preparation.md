@@ -1069,7 +1069,8 @@ when the flag is omitted. With `--online-mxfp8`, eight and sixteen ranks partiti
 MoonViT and store its projections as MXFP8. Nine ranks cannot partition its
 4,096-channel MLP into aligned shards, so each rank keeps the complete BF16
 encoder, computes every image feature locally, and publishes the columns of its
-padded hidden partition. `--no-mtp` omits draft weights
+padded hidden partition. The captured patch capacities end at 16,384 patches
+(4,096 image tokens); a larger image is rejected. `--no-mtp` omits draft weights
 and history; loading an existing package with `--mtp-draft-tokens 0` retains
 the prepared layout and selects ordinary execution.
 

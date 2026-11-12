@@ -21,7 +21,7 @@ CHECKPOINT = Path('/data/models/Kimi-K3-MXFP4-CSF')
 
 
 @torch.no_grad()
-@pytest.mark.parametrize('n,h,w', [(256, 16, 16), (65536, 256, 256)])
+@pytest.mark.parametrize('n,h,w', [(256, 16, 16), (16384, 128, 128)])
 def test_checkpoint_vision(monkeypatch, tmp_path, n, h, w):
     pytest.importorskip('fla')
     pytest.importorskip('flash_attn')

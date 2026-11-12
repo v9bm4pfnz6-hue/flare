@@ -19,7 +19,12 @@ from ignition.components.weights import DirectWeightLoader, quantize_bf16_linear
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, declare, register_finalizer
 
-PATCH_CAPACITIES = (256, 1024, 4096, 16384, 65536)
+# Captured patch capacities. The largest is the image limit of a prepared package: Helios admits an
+# image of at most that many patches (16,384 patches are 4,096 image tokens, about 1,790 x 1,790
+# pixels) and rejects a larger one. VisionInputs keeps 588 float32 pixels per patch of the largest
+# capacity, and the encoder workspace, the attention storage and the temporaries of an uncompiled
+# capture are sized by it on every rank that holds the replicated encoder.
+PATCH_CAPACITIES = (256, 1024, 4096, 16384)
 FEATURES = 16384
 HIDDEN = 7168
 VISION_HEADS = 12
