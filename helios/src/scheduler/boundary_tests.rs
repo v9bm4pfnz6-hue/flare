@@ -937,3 +937,187 @@ fn coalesced_shared_system_prefix_still_resumes_at_its_boundary() {
         assert_eq!(s.request(handle).unwrap().consumed_tokens, 2000);
     }
 }
+
+/// A scheduler in the production request geometry: 384-token physical pages,
+/// 4,608-token prefill chunks (twelve pages) and the prepared verification
+/// widths. Storage is sized for one 4,700-token generation.
+fn long_tail_scheduler() -> RequestScheduler {
+    let mut s = RequestScheduler::new(
+        [9; 32],
+        SchedulerLimits {
+            request_slots: 4,
+            max_active: 1,
+            max_sequence_tokens: 16384,
+            prefill_chunk_size: 4608,
+            pages: 128,
+            snapshots: 16,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 16,
+            vocabulary: 248320,
+            page_tokens: 384,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+        },
+    )
+    .unwrap();
+    s.measured_graph_durations(&super::tests::duration_graphs(4))
+        .unwrap();
+    s.prefill_graphs(&[128, 256, 512, 1024, 2048, 4608])
+        .unwrap();
+    s.enable_publications();
+    s
+}
+
+fn run_until_finishing(s: &mut RequestScheduler, handle: RequestHandle) {
+    for _ in 0..100_000 {
+        if s.request(handle).unwrap().phase == RequestPhase::Finishing {
+            return;
+        }
+        run_step(s);
+    }
+    panic!("request did not reach Finishing");
+}
+
+/// The token history a request records: its prompt followed by one `900` token
+/// per generated token, which is what `run_step` commits.
+fn generated_history(prompt: usize, generated: u32) -> PrefixHistory {
+    let mut history = PrefixHistory::new([9; 32]);
+    let mut tokens: Vec<u32> = (0..prompt as u32).collect();
+    tokens.extend(std::iter::repeat(900).take(generated as usize));
+    history.append(&tokens, &[]).unwrap();
+    history
+}
+
+/// Replays a request's committed prefix and, when asked, the last sampled token
+/// that was never consumed.
+fn replay(prompt: usize, generated: u32, include_unconsumed: bool) -> RequestSpec {
+    let mut tokens: Vec<u32> = (0..prompt as u32).collect();
+    let committed = generated as usize - usize::from(!include_unconsumed);
+    tokens.extend(std::iter::repeat(900).take(committed));
+    let mut request = spec(None, 0, 1);
+    request.prompt = tokens;
+    request
+}
+
+/// Finishes the request's next decode step with a status-2 record, as the
+/// runtime does when an EOS or stop sequence ends generation early.
+fn stop_decode(s: &mut RequestScheduler, handle: RequestHandle) {
+    let step = s.phase_plan(GraphKind::Decode, Some(handle));
+    assert_eq!(step.kind, GraphKind::Decode);
+    let lane = step
+        .lanes
+        .iter()
+        .find(|lane| lane.request == handle)
+        .unwrap();
+    let end = lane.start_position + lane.tokens as u64;
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&step, fence).unwrap();
+    let generated = s.request(handle).unwrap().generated_tokens;
+    let mut records = vec![CompletionRecord::default(); 4];
+    records[handle.slot as usize] = CompletionRecord {
+        generation: handle.generation as i64,
+        submission_sequence: fence.0 as i64,
+        consumed_tokens: end as i64,
+        generated_tokens: generated as i64 + 1,
+        token_id: 900,
+        status: 2,
+        ..Default::default()
+    };
+    s.complete(fence, &records, Default::default()).unwrap();
+}
+
+#[test]
+fn generated_endpoint_replays_across_the_prefill_chunk_boundary() {
+    const PROMPT: usize = 225;
+    for stop_early in [false, true] {
+        let mut s = long_tail_scheduler();
+        let output_limit = if stop_early { 4_764 } else { 4_700 };
+        let handle = s.admit(spec(None, PROMPT, output_limit)).unwrap();
+        if stop_early {
+            while s.request(handle).unwrap().generated_tokens < 4_700 {
+                run_step(&mut s);
+            }
+            stop_decode(&mut s, handle);
+        }
+        run_until_finishing(&mut s, handle);
+        let generated = s.request(handle).unwrap().generated_tokens;
+        assert!(
+            generated > 4_608,
+            "stop_early={stop_early} generated={generated}"
+        );
+        let consumed = (PROMPT + generated as usize - 1) as u64;
+        let terminal = s.finish(handle).unwrap().unwrap();
+        let history = generated_history(PROMPT, generated);
+        // Every generated token is recorded, but only the prefix that was fed
+        // back through the model is an endpoint: the final sampled token is not.
+        assert_eq!(history.token_count(), (PROMPT + generated as usize) as u64);
+        let checkpoint = s.cache().checkpoint(terminal).unwrap();
+        assert_eq!(checkpoint.prefix().consumed_tokens, consumed);
+        assert_eq!(checkpoint.prefix(), history.key_at(consumed).unwrap());
+        assert_eq!(Some(checkpoint.bucket()), history.bucket_at(consumed));
+        if !stop_early {
+            assert_eq!(consumed, 4_924);
+            assert_eq!(consumed % 64, 60);
+            assert_eq!(consumed % 384, 316);
+            assert_ne!(checkpoint.bucket(), checkpoint.prefix().digest);
+        }
+        let parent = checkpoint.parent().unwrap();
+        assert_eq!(
+            s.cache()
+                .checkpoint(parent)
+                .unwrap()
+                .prefix()
+                .consumed_tokens,
+            PROMPT as u64
+        );
+        let tail_pages = (consumed / 384) as usize;
+        assert_eq!(checkpoint.tail_pages().len(), tail_pages);
+        assert_eq!(s.cache().page_chain(terminal).unwrap().len(), tail_pages);
+
+        // The terminal is deferred: it is offered to the host tier only after a
+        // later request resumes at its exact endpoint.
+        let offered = s.take_publications();
+        assert!(offered
+            .iter()
+            .any(|publication| publication.key.consumed_tokens == PROMPT as u64));
+        assert!(offered.iter().all(|publication| publication.id != terminal));
+
+        // A replay of the committed prefix resumes without prefill and offers the
+        // terminal to the host tier.
+        let handle = s.admit(replay(PROMPT, generated, false)).unwrap();
+        assert_eq!(
+            s.request(handle).unwrap().reused_prompt_tokens(),
+            consumed
+        );
+        run_step(&mut s);
+        assert_eq!(s.request(handle).unwrap().phase, RequestPhase::Resume);
+        assert_eq!(s.plan().unwrap().kind, GraphKind::Resume);
+        let offered = s.take_publications();
+        let publication = offered
+            .iter()
+            .find(|publication| publication.id == terminal)
+            .expect("a resumed terminal must be offered to the host tier");
+        assert_eq!(publication.key.consumed_tokens, consumed);
+        assert_eq!(publication.tail_pages, tail_pages);
+        assert_eq!(publication.chain_pages.len(), tail_pages);
+        s.cancel(handle).unwrap();
+
+        // Replaying the complete previous output re-prefills exactly the pending
+        // token that was sampled after the last consumed position.
+        let handle = s.admit(replay(PROMPT, generated, true)).unwrap();
+        assert_eq!(
+            s.request(handle).unwrap().reused_prompt_tokens(),
+            consumed
+        );
+        run_step(&mut s);
+        let step = s.plan().unwrap();
+        assert_eq!(step.kind, GraphKind::Prefill);
+        assert_eq!(step.lanes[0].start_position, consumed);
+        assert_eq!(step.lanes[0].tokens, 1);
+        s.cancel(handle).unwrap();
+    }
+}

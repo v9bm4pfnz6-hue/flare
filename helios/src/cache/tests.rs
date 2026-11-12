@@ -1127,3 +1127,95 @@ fn reclamation_excludes_pins_branches_and_unready_checkpoints() {
     reclaimed.sort();
     assert_eq!(reclaimed, [PageId(0), PageId(1), PageId(2)]);
 }
+
+/// The production request geometry, `page_tokens = 384` and
+/// `prefill_chunk_size = 4608` (twelve pages), keeps a generated tail beyond
+/// one prefill chunk cacheable. The terminal endpoint is
+/// `prompt + generated - 1`: the last sampled token was never fed through the
+/// model, so it is absent from every key at or below the endpoint and must be
+/// re-prefilled by a later turn. Complete pages since the prompt checkpoint are
+/// tail pages; the remaining tokens stay in the partial page of the row.
+#[test]
+fn generated_endpoint_keys_exclude_pending_sample_at_production_geometry() {
+    const PAGE_TOKENS: u64 = 384;
+    // (prompt endpoint, generated tokens, terminal endpoint, partial page tail,
+    // partial hash block tail)
+    for (prompt, generated, terminal, partial_page, partial_block) in [
+        (110u64, 512u64, 621u64, 237u64, 45u64),
+        (111, 4_700, 4_810, 202, 10),
+    ] {
+        assert_eq!(prompt + generated - 1, terminal);
+        let mut tokens: Vec<u32> = (0..prompt as u32).collect();
+        tokens.resize(terminal as usize, 900);
+        // Sampled but never consumed: a later turn re-prefills this token.
+        tokens.push(901);
+        let mut history = PrefixHistory::new([7; 32]);
+        history.append(&tokens, &[]).unwrap();
+
+        let mut cache =
+            PrefixCheckpointCache::new([7; 32], 32, 8, PAGE_TOKENS as usize).unwrap();
+        let prompt_id = created(&mut cache, &history, &proposal(None, prompt, &[], 0, 0));
+        let pages: Vec<u32> = (0..(terminal / PAGE_TOKENS) as u32).collect();
+        let terminal_id = created(
+            &mut cache,
+            &history,
+            &proposal(Some(prompt_id), terminal, &pages, 1, 0),
+        );
+
+        let retained = cache.checkpoint(terminal_id).unwrap();
+        let retained_prefix = retained.prefix();
+        let retained_bucket = retained.bucket();
+        let retained_tail_pages = retained.tail_pages().len();
+        assert_eq!(retained_prefix.consumed_tokens, terminal);
+        assert_eq!(retained_prefix, history.key_at(terminal).unwrap());
+        // Complete pages are transferred from the parent; the partial page stays
+        // in the row and the 64-token hash block below the endpoint names the
+        // host bucket rather than the exact key.
+        assert_eq!(terminal % PAGE_TOKENS, partial_page);
+        assert_eq!(terminal % 64, partial_block);
+        assert_eq!(retained_tail_pages, pages.len());
+        assert_eq!(cache.page_chain(terminal_id).unwrap().len(), pages.len());
+        assert_eq!(Some(retained_bucket), history.bucket_at(terminal));
+        assert_ne!(retained_prefix.digest, retained_bucket);
+
+        let hit = cache.lookup(&history).unwrap();
+        assert_eq!(
+            (hit.checkpoint, hit.consumed_tokens),
+            (Some(terminal_id), terminal)
+        );
+        assert_eq!(
+            hit.pages,
+            pages.iter().copied().map(PageId).collect::<Vec<_>>()
+        );
+
+        // A different pending token changes nothing at or below the endpoint.
+        let mut pending_tokens = tokens.clone();
+        pending_tokens[terminal as usize] = 902;
+        let mut pending_history = PrefixHistory::new([7; 32]);
+        pending_history.append(&pending_tokens, &[]).unwrap();
+        assert_eq!(pending_history.key_at(terminal), history.key_at(terminal));
+        assert_eq!(
+            cache.lookup(&pending_history).unwrap().consumed_tokens,
+            terminal
+        );
+
+        // A different last consumed token breaks the endpoint key and falls back
+        // to the prompt checkpoint, whose shorter prefix is unchanged.
+        let mut changed_tokens = tokens.clone();
+        changed_tokens[terminal as usize - 1] = 903;
+        let mut changed_history = PrefixHistory::new([7; 32]);
+        changed_history.append(&changed_tokens, &[]).unwrap();
+        assert_ne!(changed_history.key_at(terminal), Some(retained_prefix));
+        assert_eq!(
+            cache.lookup(&changed_history).unwrap().consumed_tokens,
+            prompt
+        );
+
+        // A different prompt token matches no checkpoint at all.
+        let mut other_tokens = tokens.clone();
+        other_tokens[0] = 904;
+        let mut other_history = PrefixHistory::new([7; 32]);
+        other_history.append(&other_tokens, &[]).unwrap();
+        assert_eq!(cache.lookup(&other_history).unwrap().consumed_tokens, 0);
+    }
+}

@@ -3359,3 +3359,118 @@ fn state_slot_extent_uses_storage_geometry_independently_of_completion_capacity(
     assert_eq!(scheduler.execution_rows(), 1024);
     assert_eq!(scheduler.snapshot_slot(SnapshotId(3)).0, 1028);
 }
+
+/// A host restore may land a generated endpoint past one 4,608-token prefill
+/// chunk. The ticket carries the twelve complete pages since the resident
+/// prefix and one row; the restored checkpoint then publishes the same shape as
+/// a GPU-produced one and only the new prompt suffix is prefilled.
+#[test]
+fn generated_endpoint_inbound_restore_past_one_prefill_chunk() {
+    let mut scheduler = RequestScheduler::new(
+        [9; 32],
+        SchedulerLimits {
+            request_slots: 4,
+            max_active: 1,
+            max_sequence_tokens: 16384,
+            prefill_chunk_size: 4608,
+            pages: 128,
+            snapshots: 16,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 16,
+            vocabulary: 248320,
+            page_tokens: 384,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+        },
+    )
+    .unwrap();
+    scheduler.enable_publications();
+    scheduler
+        .measured_graph_durations(&duration_graphs(1))
+        .unwrap();
+
+    // A 4,924-token endpoint contains twelve complete 384-token pages through
+    // token 4,607. The partial following page starts at the 4,608-token prefill
+    // chunk boundary; four new prompt tokens follow the endpoint.
+    let consumed = 4_924u64;
+    let mut prompt: Vec<u32> = (0..225).collect();
+    prompt.extend(std::iter::repeat(900).take(consumed as usize - 225));
+    prompt.extend([901, 902, 903, 904]);
+    assert_eq!(prompt.len(), 4_928);
+    let request = RequestSpec {
+        prompt,
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 4,
+        grammar_constrained: false,
+        host_stops: false,
+        prompt_logprobs: false,
+        growable_output: false,
+    };
+    let plan = scheduler.plan_admission(&request).unwrap();
+    let key = plan.history().key_at(consumed).unwrap();
+    let admitted = scheduler
+        .admit_planned(
+            request,
+            plan,
+            Some(InboundRequest {
+                key,
+                consumed_tokens: consumed,
+                pages: 12,
+            }),
+        )
+        .unwrap();
+    let handle = admitted.handle;
+    let ticket = admitted.ticket.unwrap();
+    assert_eq!(ticket.pages.len(), 12);
+    let live = scheduler.request(handle).unwrap();
+    assert_eq!(live.phase, RequestPhase::Inbound);
+    assert_eq!(live.reused_prompt_tokens(), consumed);
+    assert_eq!(scheduler.stats().host_reused_tokens, consumed);
+    assert_eq!(scheduler.stats().inbound_waiting, 1);
+
+    scheduler.finish_inbound(key, true).unwrap();
+    let live = scheduler.request(handle).unwrap();
+    assert_eq!((live.phase, live.prefix_tokens), (RequestPhase::Restore, consumed));
+    assert_eq!(live.pages().count(), 12);
+    let restored = live.prefix().unwrap();
+    let publication = scheduler
+        .take_publications()
+        .pop()
+        .expect("the restored checkpoint must be offered");
+    assert_eq!(publication.id, restored);
+    assert_eq!(publication.key.consumed_tokens, consumed);
+    assert_eq!(publication.tail_pages, 12);
+    assert_eq!(publication.chain_pages.len(), 12);
+
+    init(&mut scheduler, 1);
+    let step = scheduler.plan().unwrap();
+    assert_eq!(step.kind, GraphKind::Prefill);
+    assert_eq!(
+        (step.lanes[0].start_position, step.lanes[0].tokens),
+        (consumed, 4)
+    );
+    scheduler.commit(&step, Fence(2)).unwrap();
+    scheduler
+        .complete(
+            Fence(2),
+            &records(handle, 2, 4_928, 1, 900, 1),
+            Default::default(),
+        )
+        .unwrap();
+    // The prompt capture publishes its checkpoint before decoding continues.
+    assert_eq!(
+        scheduler.request(handle).unwrap().phase,
+        RequestPhase::Snapshot
+    );
+    freeze(&mut scheduler, handle, 3);
+    assert_eq!(
+        scheduler.request(handle).unwrap().phase,
+        RequestPhase::Decode
+    );
+    scheduler.cancel(handle).unwrap();
+}
