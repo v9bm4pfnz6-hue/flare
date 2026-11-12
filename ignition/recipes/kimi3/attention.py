@@ -263,13 +263,20 @@ class PreparedMLA:
             and getattr(self.sparse.prefill, 'wave_attentions', None) is not None
         )
 
-    def prepare_sparse_dual(self, source):
+    def prepare_sparse_dual(self, source, *, overlap_fn=None, on_comp_fn=None):
         p, m, shards = self.projections, self.metadata, self.shards
-        p['latent_gate'](source)
+        def run_latent_proj():
+            p['latent_gate'](source)
+            if getattr(self, 'latent_ring', None) is not None:
+                slots = self.latent_ring.slots
+                world, _, width = slots.shape
+                slots[world - 1].copy_(self.local[:, :width])
+        if on_comp_fn is not None:
+            on_comp_fn(run_latent_proj)
+        else:
+            run_latent_proj()
         if getattr(self, 'latent_ring', None) is not None:
             slots = self.latent_ring.slots
-            world, tokens, width = slots.shape
-            slots[world - 1].copy_(self.local[:, :width])
             self.latent_ring()
             unpack_ring_and_rms_norm_qkv(
                 slots, self.latent_ring.first_rank, self.local_q, self.local_kv,
@@ -280,16 +287,29 @@ class PreparedMLA:
             rms_norm_columns(self.query_input[:, :self.query_norm.shape[1]], self.weights['query_norm'], self.query_norm, self.eps)
             rms_norm_columns(self.kv_input[:, :512], self.weights['kv_norm'], self.latent[:, :512], self.eps)
             self.latent[:, 512:].copy_(self.kv_input[:, 512:])
-        p['q_b'](self.query_norm)
-        if self.rotary is not None:
-            self.rotary.apply(self.query, m.positions)
-            self.rotary.apply(self.latent, m.positions)
-        self.absorb(self.query[:, :, :128].transpose(0, 1))
-        self.absorbed[:, :, 512:].copy_(self.query[:, :, 128:])
-        if not self.shared_slots:
-            self.slots.copy_(shards.token_slots(m.positions, m.token_page_table))
-        write_records(self.latent, self.slots, self.cache.view(-1, RECORD_BYTES))
-        self.sparse.prefill.select_and_gather()
+
+        def run_select_prep():
+            if self.rotary is not None:
+                self.rotary.apply(self.latent, m.positions)
+            if not self.shared_slots:
+                self.slots.copy_(shards.token_slots(m.positions, m.token_page_table))
+            write_records(self.latent, self.slots, self.cache.view(-1, RECORD_BYTES))
+            self.sparse.prefill.select_only()
+
+        def run_query_absorb():
+            p['q_b'](self.query_norm)
+            if self.rotary is not None:
+                self.rotary.apply(self.query, m.positions)
+            self.absorb(self.query[:, :, :128].transpose(0, 1))
+            self.absorbed[:, :, 512:].copy_(self.query[:, :, 128:])
+
+        if overlap_fn is not None and on_comp_fn is not None:
+            on_comp_fn(run_select_prep)
+            overlap_fn(self.sparse.prefill.gather_and_filter, run_query_absorb)
+        else:
+            run_select_prep()
+            self.sparse.prefill.gather_and_filter()
+            run_query_absorb()
 
     def run_sparse_out_half(self, wave: int):
         sl = slice(0, self.half) if wave == 0 else slice(self.half, 2 * self.half)

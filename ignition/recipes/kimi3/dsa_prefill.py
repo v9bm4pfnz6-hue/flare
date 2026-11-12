@@ -381,11 +381,13 @@ class PreparedGatheredDSA:
         self.active.copy_(self.lengths.max().reshape(1))
         self.selector()
 
-    def select_and_gather(self):
-        m = self.metadata
+    def select_only(self):
         self._prepare_context_and_queries()
         for sel in self.slice_selectors:
             sel()
+
+    def gather_and_filter(self):
+        m = self.metadata
         slots = self.ring_gather.slots
         self.ring_gather()
         _launch(_filter_sort_selected, (self.rows,),
@@ -393,6 +395,10 @@ class PreparedGatheredDSA:
                 FIRST_RANK=self.ring_gather.first_rank, LOCAL_ROWS=self.local_rows, RING=True,
                 WORLD=self.world, TOPK=2048, num_warps=8)
         self.ring_gather.release()
+
+    def select_and_gather(self):
+        self.select_only()
+        self.gather_and_filter()
 
     def attend_range(self, row_begin: int, row_end: int):
         count = row_end - row_begin

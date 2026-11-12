@@ -543,7 +543,11 @@ class PreparedDecoder:
             self.dual_total_w1 = self.buffers['dual_total_w1'][:self.half_pad_rows]
             self.delta_a = DeltaMetadata.allocate(1, source.device)
             self.delta_b = DeltaMetadata.allocate(1, source.device)
-            self.comm_priority_stream = torch.cuda.Stream(device=source.device, priority=-1)
+            try:
+                _hi_prio = min(-1, int(torch.cuda.Stream.priority_range()[1]))
+            except Exception:
+                _hi_prio = -1
+            self.comm_priority_stream = torch.cuda.Stream(device=source.device, priority=_hi_prio)
             self.comm_stream_handle = self.comm_priority_stream.cuda_stream
             self.comp_stream_handle = workspace.auxiliary_stream.cuda_stream
             self.dual_layers = []
@@ -866,7 +870,7 @@ class PreparedDecoder:
             elif attention.can_split_sparse:
                 if not mix_b_done:
                     on_comp(lambda w=w, index=index, db=delta_b, md=mode: res_b.mix(db, md, **attn_mix_kwargs(index, w, 1)))
-                attention.prepare_sparse_dual(attn_in)
+                attention.prepare_sparse_dual(attn_in, overlap_fn=overlap, on_comp_fn=on_comp)
                 on_comp(lambda attention=attention: attention.run_sparse_out_half(0))
                 overlap(
                     lambda attn_red_a=attn_red_a, out_p0=out_p0: attn_red_a(out_p0),
@@ -920,7 +924,7 @@ class PreparedDecoder:
                 mix_b_done = False
                 continue
 
-            # MoE Layer: fully overlapped dual-wave pipeline
+            # MoE Layer: pair the two largest reductions (attn_red_b, mlp_red_a) against the two routed-expert waves
             def prep_moe_a(w=w, m_a=m_a):
                 res_a.mix(tot_a, mlp_mode, sources=mlp_sources, write=-1,
                           score=w['mlp_res_score'], norm=w['post_attention_layernorm'],
@@ -938,7 +942,6 @@ class PreparedDecoder:
                 run_exp_a,
             )
 
-            # Overlap m_a.phase_expert_reduce (PCIe) || prep_moe_b (SM)!
             def prep_moe_b(w=w, m_b=m_b):
                 res_b.mix(tot_b, mlp_mode, sources=mlp_sources, write=-1,
                           score=w['mlp_res_score'], norm=w['post_attention_layernorm'],
@@ -946,13 +949,11 @@ class PreparedDecoder:
                 m_b.phase_down_pack(mlp_in[half:])
             overlap(m_a.phase_expert_reduce, prep_moe_b)
 
-            # Overlap m_b.phase_route_ring (PCIe) || (m_a.up_combine + m_b.shared) (SM)!
             def run_up_a_sh_b(m_a=m_a, m_b=m_b):
                 m_a.phase_up_combine(m_a.shared.down.output)
                 m_b.shared(mlp_in[half:])
             overlap(m_b.phase_route_ring, run_up_a_sh_b)
 
-            # Now m_b.phase_route_ring is complete -> safely run m_b.phase_router() + m_b.phase_experts() || mlp_red_a (PCIe)!
             def run_exp_b(m_b=m_b):
                 m_b.phase_router()
                 m_b.phase_experts()
