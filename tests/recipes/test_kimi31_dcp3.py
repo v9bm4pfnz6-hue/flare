@@ -86,11 +86,61 @@ def test_subgroup_partition_validation_and_tuning_consolidation() -> None:
     assert len(r_g1) == 1 and r_g1[0].ranks == (2, 3, 7) and r_g1[0].assignment == 'cfg-2'
 
 
+def test_dcp3_query_sharded_sparse_prefill_splits_over_nine_ranks() -> None:
+    from unittest.mock import patch
+    import ignition.recipes.kimi3.dsa_prefill as dsap_mod
+    from ignition.recipes.kimi3.dcp import RECORD_BYTES, ContextParallel
+
+    class Dummy:
+        def __init__(self, *a, **k):
+            self.slots = torch.zeros((9, 64, 2048), dtype=torch.int32)
+            self.first_rank = 1
+            self.args = a
+            self.kwargs = k
+
+    weights = {
+        'index_query': torch.ones((32 * 128, 1536), dtype=torch.bfloat16),
+        'index_norm': torch.ones((128,), dtype=torch.bfloat16),
+        'index_bias': torch.zeros((128,), dtype=torch.bfloat16),
+    }
+    pf_sel = object()
+    ctx = ContextParallel(
+        shards=ContextShards.on(0, 3, torch.device('cpu')),
+        heads=object(), coordinator=object(), peers=torch.zeros((3,), dtype=torch.int64),
+        slab=torch.zeros((1024, RECORD_BYTES), dtype=torch.float8_e4m3fn), prefill_layout='query_split',
+        index_peers=torch.zeros((3,), dtype=torch.int64), index_slab=torch.zeros((16, 64 * 132), dtype=torch.uint8),
+        selections=object(), tp_shards=ContextShards.on(0, 9, torch.device('cpu')), prefill_selections=pf_sel,
+    )
+    ring9 = SimpleNamespace(world_size=9, gather_capacity=32 << 20)
+    with patch.object(dsap_mod, 'prepare_projection', Dummy), \
+         patch.object(dsap_mod, 'PreparedAllGather', Dummy), \
+         patch.object(dsap_mod, 'PreparedRingGather', Dummy), \
+         patch.object(dsap_mod, 'PreparedSparseIndexer', Dummy), \
+         patch.object(dsap_mod, 'PreparedDenseMLA', Dummy), \
+         patch.object(dsap_mod, 'declare', lambda *a, **k: None), \
+         patch.object(dsap_mod.glm_pool, 'plan_queries', lambda *a, **k: SimpleNamespace(request=lambda **kw: None)):
+        for rows, exp_slices, exp_ring in ((128, 1, False), (256, 2, False), (512, 4, True)):
+            meta = SimpleNamespace(starts=torch.zeros((1,), dtype=torch.int64), lengths=torch.tensor([rows]),
+                                   positions=torch.arange(rows, dtype=torch.int64), page_table=torch.zeros((1, 4), dtype=torch.int32))
+            p = dsap_mod.PreparedGatheredDSA(
+                weights, torch.zeros((rows, 1536), dtype=torch.bfloat16), torch.zeros((rows, 128), dtype=torch.bfloat16),
+                torch.zeros((rows, 32), dtype=torch.bfloat16), torch.zeros((rows, 11, RECORD_BYTES), dtype=torch.bfloat16),
+                torch.zeros((rows, 11, 512), dtype=torch.bfloat16), torch.zeros((rows,), dtype=torch.int64),
+                meta, torch.zeros((4, RECORD_BYTES), dtype=torch.float8_e4m3fn), torch.zeros((16, 64 * 132), dtype=torch.uint8),
+                context=ctx, session=object(), coordinator=object(), name=f't{rows}', workspace=object(), buffers={},
+                latent=torch.zeros((rows, RECORD_BYTES), dtype=torch.bfloat16), peers=ctx.peers, index_peers=ctx.index_peers,
+                eps=1e-6, gather_ring=ring9 if rows >= 256 else None)
+            assert p.world == 9 and p.num_slices == exp_slices
+            assert (p.ring_gather is not None) == exp_ring
+            if not exp_ring:
+                assert p.gather.kwargs['runtime'] is pf_sel
+
+
 from tests.triton_interpreter import interpreted, run_interpreted
 
 
 def test_dcp3_selection_metadata_and_slot_parity_interpreted() -> None:
-    run_interpreted(__file__, 2, "test_dcp3_selection_interpreted", "test_dcp3_pull_context_matches_dcp9_interpreted")
+    run_interpreted(__file__, 3, "test_dcp3_selection_interpreted", "test_dcp3_pull_context_matches_dcp9_interpreted", "test_dcp3_prefill_fusions_interpreted")
 
 
 @interpreted
@@ -160,3 +210,60 @@ def test_dcp3_pull_context_matches_dcp9_interpreted() -> None:
         got_slab = torch.zeros((total_tokens, RECORD_BYTES), dtype=torch.float8_e4m3fn)
         pull_context(ptrs, page_table_3, window, got_slab.view(torch.int32), ContextShards.on(0, 3, torch.device('cpu')))
         assert torch.equal(got_slab.view(torch.uint8), expected_slab.view(torch.uint8))
+
+
+@interpreted
+def test_dcp3_prefill_fusions_interpreted() -> None:
+    import torch
+    from ignition.components.fp8_indexer import _write_keys
+    from ignition.recipes.kimi3.config import PAGE_TOKENS
+    from ignition.recipes.kimi3.dcp import ContextShards, compute_token_slots, pull_index_context
+    from ignition.recipes.kimi3.dsa_prefill import _layer_norm_128_bf16, _layernorm128_write_two_pools
+    from ignition.recipes.kimi3.pointwise import rms_norm_columns, unpack_ring_and_rms_norm_qkv
+    from ignition.recipes.kimi3.routing import _copy_slot_blocks
+
+    torch.manual_seed(919)
+    toks = 260
+    key_in = torch.randn((toks, 128), dtype=torch.bfloat16) * 5.0
+    nw = torch.randn((128,), dtype=torch.bfloat16)
+    nb = torch.randn((128,), dtype=torch.bfloat16)
+    key_ref = torch.empty_like(key_in)
+    _layer_norm_128_bf16[(toks,)](key_in, nw, nb, key_ref, key_in.stride(0), key_ref.stride(0), 1e-6, num_warps=4)
+    pos = torch.arange(toks, dtype=torch.int64)
+    ref_slab = torch.zeros(((toks + 63) // 64, 64 * 132), dtype=torch.uint8)
+    torch.library.wrap_triton(_write_keys)[(toks,)](
+        key_ref, ref_slab.view(torch.float8_e4m3fn), ref_slab.view(torch.float32), pos, ref_slab.stride(0), False, num_warps=4)
+
+    perm = torch.tensor([2, 0, 1], dtype=torch.int32)
+    tok_table = perm[None, :].expand(toks, -1).contiguous()
+    caches = [torch.zeros((6, 64 * 132), dtype=torch.uint8) for _ in range(3)]
+    for rk in range(3):
+        sh = ContextShards.on(rk, 3, torch.device('cpu'))
+        slots = torch.empty((toks,), dtype=torch.int64)
+        compute_token_slots(pos, tok_table, sh, slots)
+        assert torch.equal(slots, sh.token_slots(pos, tok_table))
+        k_out = torch.empty_like(key_ref)
+        slab_b = torch.zeros_like(ref_slab)
+        _layernorm128_write_two_pools[(toks,)](
+            key_in, nw, nb, k_out, key_in.stride(0), k_out.stride(0),
+            caches[rk].view(torch.float8_e4m3fn), caches[rk].view(torch.float32), slots, caches[rk].stride(0),
+            slab_b.view(torch.float8_e4m3fn), slab_b.view(torch.float32), pos, slab_b.stride(0), 1e-6, num_warps=4)
+        assert torch.equal(slab_b, ref_slab)
+    ptrs = torch.tensor([c.data_ptr() for c in caches], dtype=torch.int64)
+    got_idx = torch.zeros_like(ref_slab)
+    pull_index_context(ptrs, perm, torch.tensor([toks], dtype=torch.int64), got_idx, ContextShards.on(0, 3, torch.device('cpu')))
+    assert torch.equal(got_idx, ref_slab)
+
+    ring = torch.randn((9, 5, 256), dtype=torch.bfloat16)
+    qw, kvw = torch.randn((1536,), dtype=torch.bfloat16), torch.randn((512,), dtype=torch.bfloat16)
+    qi, ki = torch.empty((5, 9 * 176), dtype=torch.bfloat16), torch.empty((5, 9 * 64), dtype=torch.bfloat16)
+    _copy_slot_blocks(qi, ring[:, :, :176], 176, 2)
+    _copy_slot_blocks(ki, ring[:, :, 176:240], 64, 2)
+    q_ref, l_ref = torch.empty((5, 1536), dtype=torch.bfloat16), torch.empty((5, 576), dtype=torch.bfloat16)
+    rms_norm_columns(qi[:, :1536], qw, q_ref, 1e-6)
+    rms_norm_columns(ki[:, :512], kvw, l_ref[:, :512], 1e-6)
+    l_ref[:, 512:].copy_(ki[:, 512:576])
+    q_got, l_got = torch.empty_like(q_ref), torch.empty_like(l_ref)
+    unpack_ring_and_rms_norm_qkv(ring, 2, 176, 64, qw, kvw, q_got, l_got, 1e-6)
+    assert torch.equal(q_got.view(torch.int16), q_ref.view(torch.int16))
+    assert torch.equal(l_got.view(torch.int16), l_ref.view(torch.int16))

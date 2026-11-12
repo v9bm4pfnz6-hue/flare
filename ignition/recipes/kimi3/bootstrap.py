@@ -427,15 +427,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
                 peers=pool.share_pages(package_storage, dcp_group), slab=None,
                 prefill_layout="query_split" if sparse else "dcp",
                 index_peers=pool.share_pages(package_storage, dcp_group, suffix=".index") if sparse else None,
-                # Decode and verification exchange candidate scores across the DCP subgroup.
                 selections=(create_all_gather_runtime(dcp_group, device,
                     max_rows=max(selection_rows,
-                                 0 if sub_dcp else min(32, (config.prefill_chunk_size + shard.world_size - 1) // shard.world_size)),
+                                 0 if sub_dcp else -(-config.prefill_chunk_size // (16 * dcp_world)) * 16),
                     columns=2 * TOPK * dcp_world, ipc=package_storage.peer_storage) if sparse else None),
-                # Query-sharded sparse prefill still splits query rows across all TP ranks while pulling context from dcp_group.
                 tp_shards=(ContextShards.on(rank, shard.world_size, device) if sub_dcp else None),
                 prefill_selections=(create_all_gather_runtime(group, device,
-                    max_rows=min(32, (config.prefill_chunk_size + shard.world_size - 1) // shard.world_size),
+                    max_rows=(32 if config.prefill_gather == 'ring'
+                              else -(-config.prefill_chunk_size // (16 * shard.world_size)) * 16),
                     columns=2 * TOPK * shard.world_size, ipc=package_storage.peer_storage)
                     if sparse and sub_dcp else None),
                 dcp_group=dcp_group)

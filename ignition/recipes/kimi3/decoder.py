@@ -509,6 +509,8 @@ class PreparedDecoder:
             self.auxiliary = self.buffers["auxiliary"][:auxiliary_rows]
         # One request-metadata derivation per replay, shared by every DSA layer.
         self.selection = None
+        self.prefill_slots = None
+        self.prefill_shards = None
         if mode != "prefill" and "dsa" in config.layers:
             from .dcp import ContextShards
             from .selection import PreparedSelectionMetadata
@@ -516,6 +518,11 @@ class PreparedDecoder:
             shards = context.shards if context is not None else ContextShards()
             self.selection = PreparedSelectionMetadata(metadata, shards, rows=source.shape[0],
                 device=source.device, allocator=allocator)
+        elif mode == "prefill" and ("dsa" in config.layers or "mla" in config.layers):
+            from .dcp import ContextShards
+            self.prefill_shards = context.shards if context is not None else ContextShards()
+            self.prefill_slots = (torch.zeros((tokens,), dtype=torch.int64, device=source.device)
+                                  if allocator is None else allocator.zeros((tokens,), torch.int64))
         self.dual_wave = bool(
             mode == 'prefill' and copy_engine and getattr(runtime, 'direct_mode', '')
             and active_gather_ring is not None and stats_runtime is not None
@@ -578,7 +585,7 @@ class PreparedDecoder:
                                 selection=self.selection, coordinator=coordinator,
                                 latents=next((r for r in latent_runtimes if source.shape[0] <= r.max_batch_size),
                                              latent_runtimes[-1] if latent_runtimes else None),
-                                gather_ring=active_gather_ring, dual_wave=True, out_pad_rows=pad_r, **kwargs)
+                                gather_ring=active_gather_ring, dual_wave=True, out_pad_rows=pad_r, prefill_slots=self.prefill_slots, **kwargs)
                     out_p0, out_p1 = attention.out_pads
                 attn_red_a = copy_engine_reduction(out_p0, tot_w0, runtime=runtime,
                     coordinator=coordinator, session=session, name=prefix + '.attn_reduce.w0', **reduction_args)
@@ -646,6 +653,7 @@ class PreparedDecoder:
                             latents=next((r for r in latent_runtimes if source.shape[0] <= r.max_batch_size),
                                          latent_runtimes[-1] if latent_runtimes else None),
                             gather_ring=active_gather_ring,
+                            prefill_slots=self.prefill_slots,
                             **kwargs))
             if "mlp" in w:
                 # The dense MLP writes the MoE layers' output, which its reduction consumes before the next mixture.
@@ -727,6 +735,9 @@ class PreparedDecoder:
         # a block commits its running sum when the next block starts.
         size, eps = c["attn_res_block_size"], c["rms_norm_eps"]
         delta, mode = self.embedding.gather(local), REPLACE
+        if self.prefill_slots is not None:
+            from .dcp import compute_token_slots
+            compute_token_slots(m.positions, m.token_page_table, self.prefill_shards, self.prefill_slots)
         if self.dual_wave:
             return self._call_dual_wave(delta, mode, size, eps)
         if self.selection is not None:

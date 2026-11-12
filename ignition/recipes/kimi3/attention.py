@@ -22,7 +22,7 @@ from ignition.components.linear import BatchedUnquantizedProjection
 
 from .config import PAGE_TOKENS
 from .dcp import RECORD_BYTES, ContextShards, lse_geometry, pull_context, write_records
-from .pointwise import clamp_cast_fp8_e4m3, rms_norm_columns, sigmoid_gate, unpack_and_rms_norm_qkv
+from .pointwise import clamp_cast_fp8_e4m3, rms_norm_columns, sigmoid_gate, unpack_and_rms_norm_qkv, unpack_ring_and_rms_norm_qkv
 from .projections import prepare_projection
 
 FP8 = torch.float8_e4m3fn
@@ -32,7 +32,7 @@ class PreparedMLA:
     def __init__(self, weights, source, metadata, cache, *, mode, session, name, workspace, buffers, latents=None,
                  coordinator=None, context=None, peers=None, allocator=None, index_cache=None, index_peers=None,
                  eps=1e-6, rotary=None, gated=True, partial_budget_bytes=None, selection=None, gather_ring=None,
-                 dual_wave=False, out_pad_rows=0):
+                 dual_wave=False, out_pad_rows=0, prefill_slots=None):
         tokens, hidden = source.shape
         heads = weights["key"].shape[0]
         device = source.device
@@ -113,6 +113,14 @@ class PreparedMLA:
                 prepare_projection(self.expanded[self.half:], weights['output'], self.out_pads[1][:self.half],
                                    session=session, name=name + '.output.w1', workspace=workspace),
             )
+            self.expand_halves = (
+                BatchedUnquantizedProjection(self.attended[:self.half].transpose(0, 1), weights['value'],
+                    self.expanded[:self.half].view(self.half, heads, 128).transpose(0, 1),
+                    major='n', session=session, name=name + '.expand.w0'),
+                BatchedUnquantizedProjection(self.attended[self.half:].transpose(0, 1), weights['value'],
+                    self.expanded[self.half:].view(self.half, heads, 128).transpose(0, 1),
+                    major='n', session=session, name=name + '.expand.w1'),
+            )
         else:
             out_buf = buffer("output", hidden)
             self.output_buffer = out_buf
@@ -120,8 +128,10 @@ class PreparedMLA:
                                                             session=session, name=name + ".output", workspace=workspace)
         self.shards = ContextShards() if context is None else context.shards
         self.peers = peers
-        self.shared_slots = selection is not None and getattr(selection, 'slots', None) is not None
-        self.slots = (selection.slots[:tokens] if self.shared_slots
+        has_sel_slots = selection is not None and getattr(selection, 'slots', None) is not None
+        self.shared_slots = has_sel_slots or prefill_slots is not None
+        self.slots = (prefill_slots[:tokens] if prefill_slots is not None
+                      else selection.slots[:tokens] if has_sel_slots
                       else torch.full((tokens,), -1, dtype=torch.int64, device=device))
         self.absorb = BatchedUnquantizedProjection(
             self.query[:, :, :128].transpose(0, 1), weights['key'],
@@ -191,19 +201,15 @@ class PreparedMLA:
         p, m, shards = self.projections, self.metadata, self.shards
         p["latent_gate"](source)
         if getattr(self, 'latent_ring', None) is not None:
-            from .routing import _copy_slot_blocks
             slots = self.latent_ring.slots
             world, tokens, width = slots.shape
             slots[world - 1].copy_(self.local[:, :width])
             self.latent_ring()
-            first = self.latent_ring.first_rank
-            q, kv = self.local_q, self.local_kv
-            _copy_slot_blocks(self.query_input, slots[:, :, :q], q, first)
-            _copy_slot_blocks(self.kv_input, slots[:, :, q:q + kv], kv, first)
+            unpack_ring_and_rms_norm_qkv(
+                slots, self.latent_ring.first_rank, self.local_q, self.local_kv,
+                self.weights['query_norm'], self.weights['kv_norm'],
+                self.query_norm, self.latent, self.eps)
             self.latent_ring.release()
-            rms_norm_columns(self.query_input[:, :self.query_norm.shape[1]], self.weights['query_norm'], self.query_norm, self.eps)
-            rms_norm_columns(self.kv_input[:, :512], self.weights['kv_norm'], self.latent[:, :512], self.eps)
-            self.latent[:, 512:].copy_(self.kv_input[:, 512:])
         elif self.latent_gather is not None:
             tokens, width = self.send.shape
             if self.staged:
@@ -254,42 +260,41 @@ class PreparedMLA:
             self.dual_wave and self.sparse is not None
             and getattr(self.sparse, 'prefill', None) is not None
             and self.sparse.prefill.ring_gather is not None
-            and self.half % self.sparse.prefill.step == 0
+            and getattr(self.sparse.prefill, 'wave_attentions', None) is not None
         )
 
     def prepare_sparse_dual(self, source):
         p, m, shards = self.projections, self.metadata, self.shards
         p['latent_gate'](source)
         if getattr(self, 'latent_ring', None) is not None:
-            from .routing import _copy_slot_blocks
             slots = self.latent_ring.slots
             world, tokens, width = slots.shape
             slots[world - 1].copy_(self.local[:, :width])
             self.latent_ring()
-            q, kv = self.local_q, self.local_kv
-            _copy_slot_blocks(self.query_input, slots[:, :, :q], q, self.latent_ring.first_rank)
-            _copy_slot_blocks(self.kv_input, slots[:, :, q:q + kv], kv, self.latent_ring.first_rank)
+            unpack_ring_and_rms_norm_qkv(
+                slots, self.latent_ring.first_rank, self.local_q, self.local_kv,
+                self.weights['query_norm'], self.weights['kv_norm'],
+                self.query_norm, self.latent, self.eps)
             self.latent_ring.release()
-        rms_norm_columns(self.query_input[:, :self.query_norm.shape[1]], self.weights['query_norm'], self.query_norm, self.eps)
-        rms_norm_columns(self.kv_input[:, :512], self.weights['kv_norm'], self.latent[:, :512], self.eps)
-        self.latent[:, 512:].copy_(self.kv_input[:, 512:])
+        else:
+            rms_norm_columns(self.query_input[:, :self.query_norm.shape[1]], self.weights['query_norm'], self.query_norm, self.eps)
+            rms_norm_columns(self.kv_input[:, :512], self.weights['kv_norm'], self.latent[:, :512], self.eps)
+            self.latent[:, 512:].copy_(self.kv_input[:, 512:])
         p['q_b'](self.query_norm)
         if self.rotary is not None:
             self.rotary.apply(self.query, m.positions)
             self.rotary.apply(self.latent, m.positions)
-        self.absorbed[:, :, :512].copy_(torch.bmm(self.query[:, :, :128].transpose(0, 1), self.weights['key']).transpose(0, 1))
+        self.absorb(self.query[:, :, :128].transpose(0, 1))
         self.absorbed[:, :, 512:].copy_(self.query[:, :, 128:])
-        self.slots.copy_(shards.token_slots(m.positions, m.token_page_table))
+        if not self.shared_slots:
+            self.slots.copy_(shards.token_slots(m.positions, m.token_page_table))
         write_records(self.latent, self.slots, self.cache.view(-1, RECORD_BYTES))
         self.sparse.prefill.select_and_gather()
 
     def run_sparse_out_half(self, wave: int):
         sl = slice(0, self.half) if wave == 0 else slice(self.half, 2 * self.half)
         self.sparse.prefill.attend_range(sl.start, sl.stop)
-        att_sub = self.attended[sl]
-        att_rows, att_heads = att_sub.shape[:2]
-        self.expanded[sl].view(att_rows, att_heads, 128).copy_(
-            torch.bmm(att_sub.transpose(0, 1), self.weights['value']).transpose(0, 1))
+        self.expand_halves[wave](self.attended[sl].transpose(0, 1))
         if self.gated:
             sigmoid_gate(self.expanded[sl], self.gate[sl])
         return self.out_halves[wave](self.expanded[sl])

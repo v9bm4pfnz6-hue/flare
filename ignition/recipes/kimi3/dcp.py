@@ -84,10 +84,9 @@ class ContextShards:
 
 @triton.jit
 def _pull_context(Addresses, Table, Window, Slab, columns, WORLD: tl.constexpr, PAGE: tl.constexpr,
-                  TOKENS: tl.constexpr, WORDS: tl.constexpr, WORD_BLOCK: tl.constexpr):
-    # Persistent owner-partitioned pull: each CTA serves one owner rank so consecutive reads hit
-    # adjacent local records of the same peer GPU, and cold prompts (begin >= end) exit in 576 CTAs
-    # instead of 65,536.
+                  WARP_TOKENS: tl.constexpr, WORDS: tl.constexpr):
+    # Owner-partitioned 4-warp coalesced pull: each of the WARP_TOKENS=4 warps in a CTA pulls
+    # a distinct token of the same owner rank in 32-word (128B) cacheline bursts (90% lane utilization).
     begin = tl.load(Window).to(tl.int64)
     end = tl.load(Window + 1).to(tl.int64)
     if begin >= end:
@@ -101,17 +100,23 @@ def _pull_context(Addresses, Table, Window, Slab, columns, WORLD: tl.constexpr, 
     rem = begin % WORLD
     delta = (owner - rem + WORLD) % WORLD
     first_token_for_owner = begin + delta
-    word = tl.arange(0, WORD_BLOCK)
-    base_k = worker * TOKENS
-    step_k = workers_per_owner * TOKENS
+    tid = tl.arange(0, WARP_TOKENS * 32)
+    warp_id = (tid // 32).to(tl.int64)
+    lane = (tid % 32).to(tl.int64)
+    base_k = worker * WARP_TOKENS
+    step_k = workers_per_owner * WARP_TOKENS
     while first_token_for_owner + base_k * WORLD < end:
-        for offset in tl.range(0, TOKENS):
-            token = first_token_for_owner + (base_k + offset) * WORLD
-            if token < end:
-                local = token // WORLD
-                page = tl.load(Table + tl.minimum(local // PAGE, columns - 1)).to(tl.int64)
-                values = tl.load(source + (page * PAGE + local % PAGE) * WORDS + word, mask=word < WORDS)
-                tl.store(Slab + (token - begin) * WORDS + word, values, mask=word < WORDS)
+        token = first_token_for_owner + (base_k + warp_id) * WORLD
+        live = token < end
+        local = token // WORLD
+        page = tl.load(Table + tl.minimum(local // PAGE, columns - 1), mask=live, other=0).to(tl.int64)
+        src_base = (page * PAGE + local % PAGE) * WORDS
+        dst_base = (token - begin) * WORDS
+        for chunk in tl.static_range(0, 5):
+            col = chunk * 32 + lane
+            m = live & (col < WORDS)
+            val = tl.load(source + src_base + col, mask=m, other=0)
+            tl.store(Slab + dst_base + col, val, mask=m)
         base_k += step_k
 
 
@@ -145,50 +150,93 @@ def pull_context(addresses, table, window, slab, shards):
     """Copy every rank's records of the positions in `window`, a [begin, end) int64 pair no wider than the slab,
     into the slab [rows, 144] int32 words from its first row."""
     rows = slab.shape[0]
-    grid_ctas = min(max(shards.world, shards.world * 64), max(shards.world, triton.cdiv(rows, _PULL_TOKENS)))
+    max_ctas = shards.world * (96 if shards.world <= 3 else 64)
+    grid_ctas = min(max_ctas, max(shards.world, triton.cdiv(rows, _PULL_TOKENS)))
     grid_ctas = max(shards.world, (grid_ctas // shards.world) * shards.world)
     _launch(_pull_context, (grid_ctas,), (addresses, table, window, slab, table.shape[0]),
-            WORLD=shards.world, PAGE=PAGE_TOKENS, TOKENS=_PULL_TOKENS, WORDS=RECORD_BYTES // 4, WORD_BLOCK=256,
+            WORLD=shards.world, PAGE=PAGE_TOKENS, WARP_TOKENS=4, WORDS=RECORD_BYTES // 4,
             num_warps=4)
 
 
 @triton.jit
 def _pull_index_context(Addresses, Table, End, Destination, columns, max_records,
-                        WORLD: tl.constexpr, PAGE: tl.constexpr, ROWS: tl.constexpr):
-    # Persistent bounded-grid index pull: exits immediately when End <= 0 instead of 131,072 CTAs.
+                        WORLD: tl.constexpr, PAGE: tl.constexpr, WARP_TOKENS: tl.constexpr):
+    # Owner-partitioned 1-warp-per-token coalesced index pull: each warp reads 32 int32 words (128B)
+    # + 1 scale word from a single peer GPU without cross-GPU BAR1 scatter inside a warp.
     end = tl.load(End).to(tl.int64)
     limit = tl.minimum(end, max_records.to(tl.int64))
     if limit <= 0:
         return
     pid = tl.program_id(0).to(tl.int64)
-    step = tl.num_programs(0).to(tl.int64) * ROWS
-    words = tl.arange(0, 32)
-    base = pid * ROWS
-    while base < limit:
-        tokens = base + tl.arange(0, ROWS)
-        local = tokens // WORLD
-        live = tokens < limit
+    num_programs = tl.num_programs(0).to(tl.int64)
+    owner = pid % WORLD
+    worker = pid // WORLD
+    workers_per_owner = tl.maximum(num_programs // WORLD, 1)
+    source = tl.load(Addresses + owner).to(tl.pointer_type(tl.int32))
+    tid = tl.arange(0, WARP_TOKENS * 32)
+    warp_id = (tid // 32).to(tl.int64)
+    lane = (tid % 32).to(tl.int64)
+    base_k = worker * WARP_TOKENS
+    step_k = workers_per_owner * WARP_TOKENS
+    while owner + base_k * WORLD < limit:
+        token = owner + (base_k + warp_id) * WORLD
+        live = token < limit
+        local = base_k + warp_id
         block = local // PAGE
         page = tl.load(Table + tl.minimum(block, columns - 1), mask=live, other=-1).to(tl.int64)
         live &= (block < columns) & (page >= 0)
-        source = tl.load(Addresses + tokens % WORLD).to(tl.pointer_type(tl.int32))
-        index_page = page * 2 + local % PAGE // 64
-        src = index_page * (64 * 33) + local % 64 * 32
-        dst = tokens // 64 * (64 * 33) + tokens % 64 * 32
-        keys = tl.load(source[:, None] + src[:, None] + words[None, :], mask=live[:, None], other=0)
-        tl.store(Destination + dst[:, None] + words[None, :], keys, mask=live[:, None])
-        scale = tl.load(source + index_page * (64 * 33) + 64 * 32 + local % 64, mask=live, other=0)
-        tl.store(Destination + tokens // 64 * (64 * 33) + 64 * 32 + tokens % 64, scale, mask=live)
-        base += step
+        index_page = page * 2 + (local % PAGE) // 64
+        src = index_page * (64 * 33) + (local % 64) * 32
+        dst = (token // 64) * (64 * 33) + (token % 64) * 32
+        key_word = tl.load(source + src + lane, mask=live, other=0)
+        tl.store(Destination + dst + lane, key_word, mask=live)
+        scale_mask = live & (lane == 0)
+        scale = tl.load(source + index_page * (64 * 33) + 64 * 32 + (local % 64), mask=scale_mask, other=0)
+        tl.store(Destination + (token // 64) * (64 * 33) + 64 * 32 + (token % 64), scale, mask=scale_mask)
+        base_k += step_k
 
 
 def pull_index_context(addresses, table, end, destination, shards):
     """Copy committed index history into a contiguous, byte-identical planar index cache."""
     records = destination.shape[0] * 64
-    grid_ctas = min(512, triton.cdiv(records, 8))
+    max_ctas = shards.world * (96 if shards.world <= 3 else 64)
+    grid_ctas = min(max_ctas, max(shards.world, triton.cdiv(records, 16)))
+    grid_ctas = max(shards.world, (grid_ctas // shards.world) * shards.world)
     _launch(_pull_index_context, (grid_ctas,),
             (addresses, table, end, destination.view(torch.int32), table.numel(), records),
-            WORLD=shards.world, PAGE=PAGE_TOKENS, ROWS=8, num_warps=4)
+            WORLD=shards.world, PAGE=PAGE_TOKENS, WARP_TOKENS=4, num_warps=4)
+
+
+@triton.jit
+def _compute_token_slots_kernel(Positions, Table, OwnerPtr, SlotsOut, table_row_stride, table_col_stride,
+                                rows, WIDTH: tl.constexpr, WORLD: tl.constexpr, PAGE: tl.constexpr,
+                                TENSOR_OWNER: tl.constexpr, BLOCK: tl.constexpr):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < rows
+    owner = tl.load(OwnerPtr).to(tl.int64) if TENSOR_OWNER else tl.zeros((), dtype=tl.int64)
+    pos = tl.load(Positions + offs, mask=mask, other=-1).to(tl.int64)
+    clamped = tl.maximum(pos, 0)
+    local = clamped // WORLD
+    col = tl.minimum(local // PAGE, WIDTH - 1)
+    page = tl.load(Table + offs * table_row_stride + col * table_col_stride, mask=mask, other=-1).to(tl.int64)
+    rem = pos - (pos // WORLD) * WORLD
+    live = mask & (pos >= 0) & (rem == owner) & (page >= 0)
+    slot = tl.where(live, page * PAGE + (local % PAGE), -1)
+    tl.store(SlotsOut + offs, slot, mask=mask)
+
+
+def compute_token_slots(positions, table, shards, out):
+    """Compute shards.token_slots(positions, table) into `out` [rows] int64 in one Triton launch."""
+    rows = out.shape[0]
+    owner = shards.owner
+    tensor_owner = isinstance(owner, torch.Tensor)
+    block = 256
+    _launch(_compute_token_slots_kernel, (triton.cdiv(rows, block),),
+            (positions, table, owner if tensor_owner else positions, out,
+             table.stride(0), table.stride(1), rows),
+            WIDTH=table.shape[1], WORLD=shards.world, PAGE=PAGE_TOKENS,
+            TENSOR_OWNER=tensor_owner, BLOCK=block, num_warps=4)
+    return out
 
 
 def write_records(latent, indices, table):

@@ -45,6 +45,21 @@ class PreparedSparseIndexer:
         def finalize():
             self.binding = dsa_indexer.bind(self.plan,
                 scratch=planned_scratch(self.plan.scratch_specs(), workspace), **self.inputs)
+            scratch_obj = getattr(self.binding, 'scratch', None)
+            ms = getattr(scratch_obj, 'fused_indexer_merge_state', None)
+            if ms is not None:
+                import torch
+                from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+                # ScratchArena is reused by serialized operators (DenseMLA, MoE) that overwrite
+                # its prefix between indexer calls, whereas DSAFusedIndexer skips per-launch
+                # memset and requires merge_state to remain zeroed across launches.
+                shared_ms = getattr(workspace, '_fused_indexer_merge_state', None)
+                if shared_ms is None or shared_ms.numel() < ms.numel():
+                    shared_ms = torch.zeros_like(ms)
+                    record_numeric_tensor(shared_ms)
+                    workspace._fused_indexer_merge_state = shared_ms
+                scratch_obj.fused_indexer_merge_state = shared_ms[:ms.numel()]
 
         self._finalize = finalize
         register_finalizer(session, finalize, workspace=workspace)
