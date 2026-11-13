@@ -172,6 +172,10 @@ def validate_prefill_reduction(value):
 
 PREFILL_GATHERS = ("kernel", "ring")
 
+# MoonViT preparation layouts. The first keeps the deployed selection; the reduction layouts
+# partition the encoder over nine ranks with FP32 partial reductions and one BF16 rounding.
+VISION_LAYOUTS = ("replicated", "attention-reduction", "reduction")
+
 
 def validate_prefill_gather(value):
     """Reject prefill gather transports the recipes do not define."""
@@ -179,6 +183,68 @@ def validate_prefill_gather(value):
     if value not in PREFILL_GATHERS:
         raise UsageError("prefill gather must be one of " + ", ".join(PREFILL_GATHERS))
     return value
+
+
+def validate_vision_layout(value):
+    """Reject MoonViT preparation layouts the recipes do not define."""
+
+    if value not in VISION_LAYOUTS:
+        raise UsageError("vision layout must be one of " + ", ".join(VISION_LAYOUTS))
+    return value
+
+
+# The nine-rank vision reduction's dedicated channel follows b12x's FP32 owner-packet ring sizing:
+# one flag bank, 2 * (world - 1) aligned shard slots, and one BF16 broadcast chunk per rank.
+VISION_REDUCTION_WORLD = 9
+VISION_REDUCTION_FLAG_BYTES = 256 * 128
+VISION_REDUCTION_ALIGNMENT = 256
+
+
+def vision_reduction_channel_bytes():
+    """Device bytes of the dedicated FP32 vision channel: its slab and BF16 broadcast stage."""
+    from ignition.recipes.kimi3.vision import FP32_REDUCTION_BYTES
+
+    packet = FP32_REDUCTION_BYTES
+    shard = -(-packet // VISION_REDUCTION_WORLD)
+    shard = -(-shard // VISION_REDUCTION_ALIGNMENT) * VISION_REDUCTION_ALIGNMENT
+    stage = packet // VISION_REDUCTION_WORLD // 2
+    stage = stage // VISION_REDUCTION_ALIGNMENT * VISION_REDUCTION_ALIGNMENT
+    if stage <= 0:
+        raise ValueError("the FP32 vision reduction requires a positive BF16 broadcast stage")
+    return VISION_REDUCTION_FLAG_BYTES + 2 * (VISION_REDUCTION_WORLD - 1) * shard + stage
+
+
+def vision_reduction_packet_bytes(patches=None):
+    """Device bytes of every captured capacity's padded FP32 owner packet."""
+    from ignition.recipes.kimi3.vision import PATCH_CAPACITIES, reduction_packet_bytes
+
+    patches = PATCH_CAPACITIES if patches is None else patches
+    return sum(reduction_packet_bytes(capacity) for capacity in patches)
+
+
+def vision_reduction_workspace_bytes(layout):
+    """Device bytes of the largest BF16 vision workspace in one reduction layout."""
+    from ignition.components.parallel import TensorParallelShard
+    from ignition.recipes.kimi3.vision import PATCH_CAPACITIES, VisionScratch
+
+    if layout == "replicated":
+        return 0
+    validate_vision_layout(layout)
+    shard = TensorParallelShard(0, VISION_REDUCTION_WORLD)
+    return VisionScratch.workspace_elements(PATCH_CAPACITIES[-1], shard, layout) * 2
+
+
+def vision_reduction_fixed_bytes(layout):
+    """Device bytes a reduction vision layout adds to the recipe's fixed graph capacity.
+
+    The recipe's graph estimate describes a language-only preparation; a reduction layout
+    also holds its largest BF16 workspace, every capacity's padded FP32 packet, and the
+    dedicated nine-rank channel.
+    """
+    if layout == "replicated":
+        return 0
+    return (vision_reduction_workspace_bytes(layout) + vision_reduction_packet_bytes()
+            + vision_reduction_channel_bytes())
 
 
 @dataclass(frozen=True)
@@ -231,6 +297,8 @@ class Plan:
     online_mxfp8: bool = False
     # The plan prepares no vision encoder and serves text requests only.
     language_model_only: bool = False
+    # MoonViT preparation layout: the deployed selection, or an explicit nine-rank FP32 reduction.
+    vision_layout: str = "replicated"
     benchmark_selection: BenchmarkSelection | None = None
     prefill_graph_capacities: tuple[int, ...] | None = None
 
@@ -254,6 +322,16 @@ class Plan:
         validate_prefill_gather(self.prefill_gather)
         if self.prefill_gather != "kernel" and self.recipe.name not in ("kimi3", "kimi31"):
             raise UsageError("--prefill-gather requires Kimi K3 or K3.1")
+        validate_vision_layout(self.vision_layout)
+        if self.vision_layout != "replicated":
+            if self.recipe.name not in ("kimi3", "kimi31"):
+                raise UsageError("--vision-layout reduction layouts require Kimi K3 or K3.1")
+            if self.language_model_only:
+                raise UsageError("--vision-layout reduction layouts require the vision encoder")
+            # Target and draft projections keep the plan's online MXFP8 conversion; only the
+            # MoonViT encoder stays BF16 because a reduction layout slices checkpoint matrices.
+            if self.world_size != 9:
+                raise UsageError("--vision-layout reduction layouts require nine ranks (nine GPUs)")
         if self.prefill_graph_capacities is not None:
             from ignition.components.capacity import prefill_capacities
 
@@ -345,8 +423,18 @@ class Plan:
         return self.live_rows * self.costs.state_row_bytes
 
     @property
+    def vision_reduction_bytes(self) -> int:
+        """Device bytes the reduction vision layout adds beyond the recipe's graph estimate.
+
+        The recipe's graph estimate describes a language-only preparation; the reduction
+        layouts also hold their largest BF16 workspace, every capacity's padded FP32 packet,
+        and the dedicated reduction channel. A replicated layout adds none of them.
+        """
+        return vision_reduction_fixed_bytes(self.vision_layout)
+
+    @property
     def fixed_bytes(self) -> int:
-        return self.weights_bytes + self.graph_bytes + self.live_bytes
+        return self.weights_bytes + self.graph_bytes + self.live_bytes + self.vision_reduction_bytes
 
     @property
     def demand_pages(self) -> int:
@@ -450,6 +538,9 @@ class Plan:
             "tuning_gpus": [gpu.index for gpu in self.tuning_gpus],
             "speculative_token_capacity": self.speculative_token_capacity,
             "online_mxfp8": self.online_mxfp8, "language_model_only": self.language_model_only,
+            "vision_layout": self.vision_layout,
+            **({} if not self.vision_reduction_bytes
+               else {"vision_reduction_bytes": self.vision_reduction_bytes}),
             "speculation": None if self.speculation is None else {
                 "draft_tokens": self.speculation.draft_tokens, "adaptive": self.speculation.adaptive,
                 **({} if self.speculation.method is None else {"method": self.speculation.method}),
@@ -488,7 +579,8 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, concur
         roce_chain: bool = False,
         image_concurrency: int | None = None, online_mxfp8: bool = False,
         language_model_only: bool = False, mla_compute_mode: str | None = None,
-        prefill_reduction: str = "fp32-owner-packet", prefill_gather: str = "kernel") -> Plan:
+        prefill_reduction: str = "fp32-owner-packet", prefill_gather: str = "kernel",
+        vision_layout: str = "replicated") -> Plan:
     """Size pages and the prefix cache to the supply; the result may not fit.
 
     Weights come from the checkpoint's stored tensors and graphs and scratch from
@@ -548,7 +640,8 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, concur
                 # Language-only plans prepare no vision encoder, so no image feature slots.
                 image_concurrency=0 if language_model_only else (min(4, concurrency) if recipe.max_images else 0)
                     if image_concurrency is None else image_concurrency, online_mxfp8=online_mxfp8,
-                language_model_only=language_model_only, prefill_graph_capacities=prefill_graph_capacities)
+                language_model_only=language_model_only, prefill_graph_capacities=prefill_graph_capacities,
+                vision_layout=vision_layout)
     available = plan.supply_bytes - plan.fixed_bytes
     target = min(CACHE_STATES_PER_REQUEST * concurrency, max(1, available // costs.state_row_bytes))
     if cache_states is not None:
@@ -568,9 +661,11 @@ def _per_gpu(plan: Plan) -> str:
 
 def _shortfall(plan: Plan, options: list[str], scope: str) -> CapacityError:
     need = plan.fixed_bytes + plan.page_bytes
+    vision = ("" if not plan.vision_reduction_bytes
+              else f" + {_gib(plan.vision_reduction_bytes)} GiB vision reduction")
     lines = [
         f"needs {_gib(plan.weights_bytes)} GiB weights + {_gib(plan.graph_bytes)} GiB graphs"
-        f" + {_gib(plan.live_bytes)} GiB live state",
+        f" + {_gib(plan.live_bytes)} GiB live state{vision}",
         f"+ {_gib(plan.page_bytes)} GiB minimum pages ({plan.concurrency} × {MINIMUM_REQUEST_TOKENS:,} tokens)"
         f" = {_gib(need)} GiB{_per_gpu(plan)};",
         f"has {_gib(plan.free_bytes)} GiB free − {_gib(plan.headroom_bytes)} GiB headroom"
@@ -604,7 +699,8 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, selec
          expert_scale_compression: str | None = None, roce_ring: bool = False, roce_chain: bool = False,
          image_concurrency: int | None = None, online_mxfp8: bool = False,
          language_model_only: bool = False, mla_compute_mode: str | None = None,
-         prefill_reduction: str = "fp32-owner-packet", prefill_gather: str = "kernel") -> Plan:
+         prefill_reduction: str = "fp32-owner-packet", prefill_gather: str = "kernel",
+         vision_layout: str = "replicated") -> Plan:
     """Select GPUs and size the plan, or raise a capacity error that lists working settings.
 
     Without `selected`, the plan uses the smallest supported tensor-parallel size
@@ -634,6 +730,19 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, selec
         raise UsageError(f"--prefill-chunk-size for {checkpoint.alias} must be a multiple of 64"
                          f" from 64 through {recipe.context:,}")
     world_sizes = recipe.tensor_parallel
+    validate_vision_layout(vision_layout)
+    if vision_layout != "replicated":
+        # The reduction layouts prepare exactly nine ranks. Evaluating only that candidate keeps
+        # automatic selection from constructing an invalid eight- or sixteen-rank Plan, which
+        # rejects the layout before the nine-rank candidate is tried.
+        if recipe.name not in ("kimi3", "kimi31"):
+            raise UsageError("--vision-layout reduction layouts require Kimi K3 or K3.1")
+        if language_model_only:
+            raise UsageError("--vision-layout reduction layouts require the vision encoder"
+                             " that --language-model-only leaves unloaded")
+        if 9 not in world_sizes:
+            raise UsageError("--vision-layout reduction layouts are prepared on nine ranks (nine GPUs)")
+        world_sizes = (9,)
     if speculation is not None and speculation.vocabulary_parallel_sampling:
         if recipe.name != "deepseek41":
             raise UsageError("--vocabulary-parallel-sampling requires DeepSeek V4.1")
@@ -668,7 +777,7 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, selec
                    image_concurrency=None if image_concurrency is None else min(image_concurrency, concurrency),
                    online_mxfp8=online_mxfp8, language_model_only=language_model_only,
                    mla_compute_mode=mla_compute_mode, prefill_reduction=prefill_reduction,
-                   prefill_gather=prefill_gather)
+                   prefill_gather=prefill_gather, vision_layout=vision_layout)
 
     def automatic(world_size, **settings):
         """Plan the first GPUs that each fit, else the GPUs with the most free memory."""

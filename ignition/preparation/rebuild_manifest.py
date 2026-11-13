@@ -236,6 +236,10 @@ def from_plan(model, plan, *, compiled_forwards):
         result['shard_hyperconnections'] = True
     if plan.joint_tuning:
         result['joint_tuning'] = True
+    # A non-default MoonViT layout changes prepared weights, scratch, and graphs. Keep the
+    # field absent for the default layout so existing package identity is unchanged.
+    if plan.vision_layout != 'replicated':
+        result['vision_layout'] = plan.vision_layout
     if (s := plan.speculation) is not None:
         result['speculation'] = dict(draft_tokens=s.draft_tokens,
             adaptive=s.adaptive,

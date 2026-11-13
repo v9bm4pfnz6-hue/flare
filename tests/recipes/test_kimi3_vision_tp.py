@@ -14,9 +14,17 @@ from ignition.components.parallel import TensorParallelShard
 from ignition.components.weights import DirectWeightLoader
 from ignition.preparation.scratch import GraphBufferPool
 from ignition.recipes.kimi3.vision import (
-    HEAD_SIZE, HIDDEN, INTERMEDIATE, PATCH_CAPACITIES, VISION_HEADS, PreparedVision, ProjectionGatherScratch,
-    VisionInputs, VisionScratch, VisionWeights, encoder_shard, head_range, partitions_evenly, projection_partitions,
+    FP32_REDUCTION_BYTES, HEAD_SIZE, HIDDEN, INTERMEDIATE, MLP_ROWS, PATCH_CAPACITIES, REDUCTION_COLUMNS,
+    REDUCTION_LAYOUTS, REDUCTION_WORLD, VISION_HEADS, PreparedVision, ProjectionGatherScratch,
+    VisionInputs, VisionScratch, VisionWeights, encoder_shard, head_range, mlp_row_range, partitions_evenly,
+    projection_partitions, reduction_packet_bytes, reduction_partitions, reduction_rows, select_vision_layout,
 )
+
+
+def tensors(scratch):
+    """Every tensor field of a scratch dataclass, skipping non-storage metadata."""
+    return tuple(value for name in scratch.__dataclass_fields__
+                 for value in (getattr(scratch, name),) if isinstance(value, torch.Tensor))
 
 
 @pytest.mark.parametrize('world', (1, 2, 4, 8, 16))
@@ -134,7 +142,7 @@ def test_scratch_layout_and_pool_offsets_agree_on_all_ranks(world):
         assert scratch.mlp_up.shape == (256, INTERMEDIATE // world)
         assert scratch.activated.shape == (64, INTERMEDIATE // world)
         assert scratch.output.shape == (64, HIDDEN)
-        assert all(value.is_contiguous() for value in scratch.__dict__.values())
+        assert all(value.is_contiguous() for value in tensors(scratch))
         for stage in ((scratch.query, scratch.key, scratch.value, scratch.qkv, scratch.projected),
                       (scratch.query, scratch.key, scratch.value, scratch.attended, scratch.projected),
                       (scratch.mlp_up, scratch.mlp_down), (scratch.merged, scratch.activated),
@@ -405,3 +413,346 @@ def test_loader_rejects_non_bf16_projection_even_on_empty_head_rank(monkeypatch,
     monkeypatch.setattr(vision, 'DirectWeightLoader', _CPUWeightLoader)
     with pytest.raises(ValueError, match='expected unquantized BF16 vision projection'):
         VisionWeights.load(manifest, 'cpu', shard=TensorParallelShard(rank, world))
+
+# Reduction preparation layouts: exact BF16 checkpoint slices, padded FP32 owner packets, and one
+# BF16 store into the unchanged residual path.
+
+
+@pytest.mark.parametrize('world,online_mxfp8', ((1, False), (1, True), (2, True), (8, True), (16, True),
+                                                (9, False), (9, True), (8, False)))
+def test_replicated_layout_keeps_the_deployed_vision_selection(world, online_mxfp8):
+    shard = TensorParallelShard(0, world)
+    deployed = 'mxfp8-sharded' if encoder_shard(shard, online_mxfp8) is not None else 'replicated'
+    assert select_vision_layout(shard, online_mxfp8) == deployed
+    assert select_vision_layout(shard, online_mxfp8, 'replicated') == deployed
+
+
+@pytest.mark.parametrize('layout', REDUCTION_LAYOUTS)
+def test_reduction_layout_is_selected_only_for_nine_ranks(layout):
+    shard = TensorParallelShard(0, REDUCTION_WORLD)
+    # The plan's online MXFP8 conversion stays enabled for the target and draft model; only the
+    # MoonViT encoder stays BF16, so layout selection accepts either conversion flag.
+    assert select_vision_layout(shard, False, layout) == layout
+    assert select_vision_layout(shard, True, layout) == layout
+    with pytest.raises(ValueError, match='nine ranks'):
+        select_vision_layout(TensorParallelShard(0, 8), False, layout)
+    with pytest.raises(ValueError, match='nine ranks'):
+        select_vision_layout(TensorParallelShard(0, 16), True, layout)
+    with pytest.raises(ValueError, match='vision layout'):
+        select_vision_layout(shard, False, 'padded')
+
+
+def test_reduction_packets_pad_only_the_ring_transport():
+    assert [reduction_rows(patches) for patches in PATCH_CAPACITIES] == [261, 1026, 4104, 16389]
+    assert reduction_packet_bytes(PATCH_CAPACITIES[-1]) == FP32_REDUCTION_BYTES == 67_129_344
+    for patches in PATCH_CAPACITIES:
+        rows = reduction_rows(patches)
+        assert rows >= patches and rows - patches < REDUCTION_WORLD
+        assert rows * REDUCTION_COLUMNS % (REDUCTION_WORLD * 8) == 0
+        assert reduction_packet_bytes(patches) % (REDUCTION_WORLD * 8 * 4) == 0
+        assert reduction_packet_bytes(patches) <= FP32_REDUCTION_BYTES
+    with pytest.raises(ValueError):
+        reduction_rows(0)
+
+
+def test_reduction_mlp_slices_share_one_exact_range():
+    ranges = [mlp_row_range(TensorParallelShard(rank, REDUCTION_WORLD)) for rank in range(REDUCTION_WORLD)]
+    assert [last - first for first, last in ranges] == [MLP_ROWS] * 8 + [512]
+    assert ranges[0] == (0, MLP_ROWS) and ranges[-1] == (3584, INTERMEDIATE)
+    assert [column for first, last in ranges for column in range(first, last)] == list(range(INTERMEDIATE))
+    for rank in range(REDUCTION_WORLD):
+        shard = TensorParallelShard(rank, REDUCTION_WORLD)
+        assert reduction_partitions('vision_tower.encoder.blocks.0.mlp.fc0.weight', shard, mlp=True) == (
+            (mlp_row_range(shard),), None)
+        assert reduction_partitions('vision_tower.encoder.blocks.0.mlp.fc1.weight', shard, mlp=True) == (
+            (None,), mlp_row_range(shard))
+        # The attention-only layout keeps the complete MLP on every rank.
+        assert reduction_partitions('vision_tower.encoder.blocks.0.mlp.fc0.weight', shard, mlp=False) is None
+        assert reduction_partitions('vision_tower.encoder.blocks.0.mlp.fc1.weight', shard, mlp=False) is None
+        assert reduction_partitions('mm_projector.proj.0.weight', shard, mlp=True) is None
+        first, last = head_range(shard)
+        assert reduction_partitions('vision_tower.encoder.blocks.0.wqkv.weight', shard, mlp=False) == (
+            tuple((offset + first * HEAD_SIZE, offset + last * HEAD_SIZE)
+                  for offset in (0, VISION_HEADS * HEAD_SIZE, 2 * VISION_HEADS * HEAD_SIZE)), None)
+        assert reduction_partitions('vision_tower.encoder.blocks.0.wo.weight', shard, mlp=False) == (
+            (None,), (first * HEAD_SIZE, last * HEAD_SIZE))
+
+
+@pytest.mark.parametrize('layout', REDUCTION_LAYOUTS)
+def test_reduction_scratch_keeps_rank_independent_pool_offsets(layout):
+    pool = GraphBufferPool('cpu', chunk_bytes=1 << 20)
+    reference = None
+    for member in range(REDUCTION_WORLD):
+        shard = TensorParallelShard(member, REDUCTION_WORLD)
+        cursor = pool.cursor()
+        scratch = VisionScratch.allocate(64, 'cpu', shard=shard, layout=layout, buffers=cursor)
+        trailing = cursor.zeros((64, HIDDEN // REDUCTION_WORLD), torch.bfloat16)
+        if reference is None:
+            reference = pool.nbytes, trailing.data_ptr()
+        assert (pool.nbytes, trailing.data_ptr()) == reference
+        first, last = head_range(shard)
+        heads = last - first
+        assert scratch.query.shape == (64, heads, HEAD_SIZE)
+        assert scratch.qkv.shape == (64, 3 * heads * HEAD_SIZE)
+        assert scratch.attended.shape == (64, heads * HEAD_SIZE)
+        local_mlp = (INTERMEDIATE if layout == 'attention-reduction'
+                     else INTERMEDIATE - 8 * MLP_ROWS if member == REDUCTION_WORLD - 1 else MLP_ROWS)
+        assert scratch.mlp_up.shape == (64, local_mlp)
+        assert scratch.merged.shape == (16, INTERMEDIATE)
+        assert scratch.activated.shape == (16, INTERMEDIATE)
+        assert scratch.output.shape == (16, HIDDEN)
+        assert scratch.reduction.shape == (reduction_rows(64), REDUCTION_COLUMNS)
+        assert scratch.reduction.dtype == torch.float32 and scratch.reduction.is_contiguous()
+        assert int(scratch.reduction[64:].count_nonzero()) == 0
+        assert all(tensor.is_contiguous() for tensor in tensors(scratch))
+    largest = VisionScratch.allocate(PATCH_CAPACITIES[-1], 'cpu', shard=TensorParallelShard(0, REDUCTION_WORLD),
+                                     layout=layout)
+    assert largest.reduction.numel() * largest.reduction.element_size() == FP32_REDUCTION_BYTES
+    shard = TensorParallelShard(0, REDUCTION_WORLD)
+    heads = -(-VISION_HEADS // REDUCTION_WORLD)
+    intermediate = (INTERMEDIATE if layout == 'attention-reduction'
+                    else INTERMEDIATE - (REDUCTION_WORLD - 1) * MLP_ROWS)
+    width = max(588, 3 * heads * HEAD_SIZE, intermediate, INTERMEDIATE // 4, HIDDEN // 4)
+    # The attention-only layout's complete MLP workspace dominates; the full layout's largest
+    # slice is the last rank's 512 channels, so the merger's 1,792-channel row dominates.
+    assert width == (INTERMEDIATE if layout == 'attention-reduction' else HIDDEN // 4)
+    assert VisionScratch.workspace_elements(64, shard, layout) == 64 * width
+
+
+_REDUCTION_SHAPES = {
+    'vision_tower.encoder.blocks.0.wqkv.weight': (4608, 1024),
+    'vision_tower.encoder.blocks.0.wo.weight': (1024, 1536),
+    'vision_tower.encoder.blocks.0.mlp.fc0.weight': (INTERMEDIATE, 1024),
+    'vision_tower.encoder.blocks.0.mlp.fc1.weight': (1024, INTERMEDIATE),
+    'vision_tower.encoder.blocks.0.norm0.weight': (1024,),
+    'vision_tower.encoder.blocks.0.norm1.weight': (1024,),
+    'mm_projector.proj.0.weight': (INTERMEDIATE, INTERMEDIATE),
+    'mm_projector.proj.2.weight': (HIDDEN, INTERMEDIATE),
+    'mm_projector.post_norm.weight': (HIDDEN,),
+    'vision_tower.patch_embed.proj.weight': (1024, 3, 14, 14),
+    'vision_tower.patch_embed.pos_emb.weight': (64, 64, 1024),
+}
+
+
+def _reduction_source():
+    return {name: (torch.arange(shape[0]) % 251).bfloat16().view(
+        shape[0], *((1,) * (len(shape) - 1))).expand(shape) for name, shape in _REDUCTION_SHAPES.items()}
+
+
+@pytest.mark.parametrize('layout', REDUCTION_LAYOUTS)
+@pytest.mark.parametrize('online_mxfp8', (False, True))
+def test_reduction_loader_takes_exact_bf16_slices_and_never_converts(monkeypatch, tmp_path, layout, online_mxfp8):
+    from ignition.recipes.kimi3 import vision
+
+    prefix = 'vision_tower.encoder.blocks.0.'
+    source = _reduction_source()
+    converted = []
+    monkeypatch.setattr(vision, 'DirectWeightLoader', _CPUWeightLoader)
+    monkeypatch.setattr(vision, 'quantize_bf16_linear_as_mxfp8',
+                        lambda weight, retain_scale_rows=True:
+                        converted.append(tuple(weight.shape)) or _Packed(tuple(weight.shape)))
+    loaded = []
+    for rank in range(REDUCTION_WORLD):
+        shard = TensorParallelShard(rank, REDUCTION_WORLD)
+        weights = VisionWeights.load(_manifest(tmp_path, source), 'cpu', shard=shard,
+                                     online_mxfp8=online_mxfp8, layout=layout)
+        assert weights.layout == layout and weights.reduction and weights.shard == shard
+        loaded.append(weights.tensors)
+    # MoViT stays BF16 even when the plan converts target and draft projections.
+    assert converted == []
+    full_wqkv = torch.empty_like(source[prefix + 'wqkv.weight'])
+    full_wo = torch.empty_like(source[prefix + 'wo.weight'])
+    full_fc0 = torch.empty_like(source[prefix + 'mlp.fc0.weight'])
+    full_fc1 = torch.empty_like(source[prefix + 'mlp.fc1.weight'])
+    for rank, tensors in enumerate(loaded):
+        first, last = head_range(TensorParallelShard(rank, REDUCTION_WORLD))
+        width = (last - first) * HEAD_SIZE
+        wqkv = tensors[prefix + 'wqkv.weight']
+        assert wqkv.dtype == torch.bfloat16 and wqkv.shape == (3 * width, 1024)
+        for segment in range(3):
+            base = segment * width
+            full_wqkv[segment * VISION_HEADS * HEAD_SIZE + first * HEAD_SIZE:
+                       segment * VISION_HEADS * HEAD_SIZE + last * HEAD_SIZE] = wqkv[base:base + width]
+        wo = tensors[prefix + 'wo.weight']
+        assert wo.dtype == torch.bfloat16 and wo.shape == (1024, width)
+        full_wo[:, first * HEAD_SIZE:last * HEAD_SIZE] = wo
+        if layout == 'reduction':
+            rows = mlp_row_range(TensorParallelShard(rank, REDUCTION_WORLD))
+            fc0 = tensors[prefix + 'mlp.fc0.weight']
+            fc1 = tensors[prefix + 'mlp.fc1.weight']
+            assert fc0.shape == (rows[1] - rows[0], 1024) and fc1.shape == (1024, rows[1] - rows[0])
+            torch.testing.assert_close(fc0, source[prefix + 'mlp.fc0.weight'][rows[0]:rows[1]], atol=0, rtol=0)
+            torch.testing.assert_close(fc1, source[prefix + 'mlp.fc1.weight'][:, rows[0]:rows[1]], atol=0, rtol=0)
+            full_fc0[rows[0]:rows[1]] = fc0
+            full_fc1[:, rows[0]:rows[1]] = fc1
+        else:
+            torch.testing.assert_close(tensors[prefix + 'mlp.fc0.weight'],
+                                       source[prefix + 'mlp.fc0.weight'], atol=0, rtol=0)
+            torch.testing.assert_close(tensors[prefix + 'mlp.fc1.weight'],
+                                       source[prefix + 'mlp.fc1.weight'], atol=0, rtol=0)
+        for name in ('mm_projector.proj.0.weight', 'mm_projector.proj.2.weight',
+                     'mm_projector.post_norm.weight', 'vision_tower.patch_embed.proj.weight',
+                     'vision_tower.patch_embed.pos_emb.weight'):
+            torch.testing.assert_close(tensors[name], source[name], atol=0, rtol=0)
+    torch.testing.assert_close(full_wqkv, source[prefix + 'wqkv.weight'], atol=0, rtol=0)
+    torch.testing.assert_close(full_wo, source[prefix + 'wo.weight'], atol=0, rtol=0)
+    if layout == 'reduction':
+        torch.testing.assert_close(full_fc0, source[prefix + 'mlp.fc0.weight'], atol=0, rtol=0)
+        torch.testing.assert_close(full_fc1, source[prefix + 'mlp.fc1.weight'], atol=0, rtol=0)
+
+
+def test_reduction_vision_layout_keeps_target_mxfp8_conversion():
+    from ignition.recipes.kimi3.bootstrap import PreparationConfig
+
+    assert PreparationConfig().vision_layout == 'replicated'
+    reduced = PreparationConfig(online_mxfp8=True, vision_layout='reduction', devices=tuple(range(9)))
+    assert reduced.online_mxfp8 is True and reduced.vision_layout == 'reduction'
+    with pytest.raises(ValueError, match='nine ranks'):
+        PreparationConfig(online_mxfp8=True, vision_layout='reduction')
+    with pytest.raises(ValueError, match='vision layout'):
+        PreparationConfig(vision_layout='padded')
+    with pytest.raises(ValueError, match='vision encoder'):
+        PreparationConfig(online_mxfp8=True, vision_layout='reduction', devices=tuple(range(9)), vision=False)
+
+
+def test_text_only_preparation_has_no_vision_reduction_layout():
+    from types import SimpleNamespace
+
+    from ignition.recipes.kimi3.bootstrap import vision_reduction_layout
+
+    # A language-model-only preparation loads no vision weights, so bootstrap must not read a
+    # layout or allocate the dedicated reduction channel for it.
+    assert vision_reduction_layout(SimpleNamespace(vision=None)) is None
+    assert vision_reduction_layout(
+        SimpleNamespace(vision=SimpleNamespace(reduction=False, layout='replicated'))) is None
+    assert vision_reduction_layout(
+        SimpleNamespace(vision=SimpleNamespace(reduction=True, layout='reduction'))) == 'reduction'
+
+
+class _FakeReduction:
+    def __init__(self, packet, output, rows):
+        self.packet, self.output, self.rows, self.calls = packet, output, rows, 0
+
+    def __call__(self):
+        self.calls += 1
+        self.output.copy_(self.packet[:self.rows])
+        return self.output
+
+
+def test_reduction_projection_writes_an_fp32_prefix_then_stores_the_ring_rounding(monkeypatch):
+    from types import SimpleNamespace
+
+    from ignition.recipes.kimi3 import vision
+
+    rows, columns, in_features = 5, 4, 3
+    packet = torch.zeros((18, columns))
+    output = torch.empty((rows, columns), dtype=torch.bfloat16)
+    scratch = SimpleNamespace(reduction=packet, projected=output, patches=torch.zeros((rows, 1)))
+
+    class FakeProjection:
+        def __init__(self, source, weight, out, *, session, name):
+            assert out.dtype == torch.float32 and out.shape == (rows, columns)
+            self.weight, self.out, self.name = weight, out, name
+
+        def __call__(self, source):
+            self.out.copy_(torch.nn.functional.linear(source.float(), self.weight.float()))
+            return self.out
+
+    monkeypatch.setattr(vision, 'UnquantizedProjection', FakeProjection)
+    factory_calls = []
+
+    def factory(packet_arg, output_arg, *, name):
+        factory_calls.append((name, packet_arg.data_ptr(), output_arg.data_ptr()))
+        return _FakeReduction(packet_arg, output_arg, rows)
+
+    reduction = vision._ReductionOutput.prepare(scratch, factory, name='vision64.reduction')
+    source = (torch.arange(rows * in_features).view(rows, in_features).bfloat16() / 8)
+    weight = (torch.arange(columns * in_features).view(columns, in_features).bfloat16() / 8)
+    operation = vision._ReductionProjection(weight, source, reduction, session=None, name='vision0.output')
+    result = operation(source)
+    expected = torch.nn.functional.linear(source.float(), weight.float())
+    assert result is output
+    torch.testing.assert_close(packet[:rows], expected, atol=0, rtol=0)
+    assert int(packet[rows:].count_nonzero()) == 0
+    assert torch.equal(output, expected.bfloat16())
+    assert factory_calls == [('vision64.reduction', packet.data_ptr(), output.data_ptr())]
+    with pytest.raises(ValueError, match='padded FP32 packet'):
+        vision._ReductionOutput.prepare(
+            SimpleNamespace(reduction=None, projected=output, patches=torch.zeros((rows, 1))),
+            factory, name='x')
+
+
+def test_reduction_attention_keeps_local_heads_and_the_reference_schedule_hook(monkeypatch):
+    from ignition.recipes.kimi3 import vision
+
+    shard = TensorParallelShard(0, REDUCTION_WORLD)
+    scratch = VisionScratch.allocate(8, 'cpu', shard=shard, layout='attention-reduction')
+    reduction = _FakeReduction(scratch.reduction, scratch.projected, 8)
+    reduction_output = vision._ReductionOutput(scratch.reduction, 8, reduction)
+
+    class FakeAttention:
+        def __init__(self, q, k, v, cu, out, *, session, workspace, name):
+            self.q, self.k, self.v, self.cu, self.out, self.name = q, k, v, cu, out, name
+
+        def __call__(self):
+            self.out.copy_(self.q.reshape(self.out.shape))
+
+    def fake_rotary(q, k, embeddings, positions, q_out, k_out, flag):
+        q_out.copy_(q)
+        k_out.copy_(k)
+
+    class FakeProjection:
+        def __init__(self, source, weight, out, *, session, name):
+            self.weight, self.out = weight, out
+
+        def __call__(self, source):
+            self.out.copy_(torch.nn.functional.linear(source.float(), self.weight.float()))
+            return self.out
+
+    monkeypatch.setattr(vision, 'PreparedVarlenAttention', FakeAttention)
+    monkeypatch.setattr(vision, 'apply_cached_rotary', fake_rotary)
+    monkeypatch.setattr(vision, 'UnquantizedProjection', FakeProjection)
+    # The fused QKV projection goes through the shared projection component.
+    monkeypatch.setattr(vision, 'prepare_projection',
+                        lambda source, weight, output, *, session, workspace, activation_mode, name:
+                        FakeProjection(source, weight, output, session=session, name=name))
+    heads = head_range(shard)[1] - head_range(shard)[0]
+    weights = {'wqkv.weight': torch.zeros((3 * heads * HEAD_SIZE, 1024)),
+               'wo.weight': torch.zeros((1024, heads * HEAD_SIZE))}
+    attention = vision._Attention(weights, scratch, None, None, session=None, workspace=None,
+                                  name='vision.0', shard=shard, gather_scratch=None, gather_factory=None,
+                                  reduction=reduction_output)
+    assert attention.heads == heads == 2
+    assert attention.attention_name == 'vision.0.attention'
+    assert isinstance(attention.output, vision._ReductionProjection)
+    assert attention.output.partial.shape == (8, 1024)
+    output = attention(scratch.hidden, cu_seqlens=None, position_embeddings=None)
+    assert output is scratch.projected
+    assert reduction.calls == 1
+
+
+@pytest.mark.parametrize('layout,packed,heads,expected', (
+    ('replicated', False, 12, False),
+    ('mxfp8-sharded', True, 2, True),
+    ('mxfp8-sharded', False, 12, False),
+    ('attention-reduction', False, 2, True),
+    ('reduction', False, 1, True),
+))
+def test_reference_attention_inheritance_covers_every_head_partition(layout, packed, heads, expected):
+    from ignition.recipes.kimi3.vision import reference_attention_required
+
+    assert reference_attention_required(layout, packed, heads) is expected
+
+
+@pytest.mark.parametrize('layout', REDUCTION_LAYOUTS)
+def test_reduction_encoder_requires_a_packet_and_a_reduction_factory(layout):
+    from dataclasses import replace as dataclass_replace
+
+    shard = TensorParallelShard(0, REDUCTION_WORLD)
+    scratch = VisionScratch.allocate(8, 'cpu', shard=shard, layout=layout)
+    weights = VisionWeights({}, shard, layout)
+    with pytest.raises(ValueError, match='FP32 reduction factory'):
+        PreparedVision(weights, scratch, None, session=None, workspace=None, name='vision')
+    with pytest.raises(ValueError, match='padded FP32 packet'):
+        PreparedVision(weights, dataclass_replace(scratch, reduction=None), None, session=None, workspace=None,
+                       name='vision', reduction_factory=lambda packet, output, *, name: None)

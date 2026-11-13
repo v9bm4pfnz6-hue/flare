@@ -43,6 +43,8 @@ from ignition.preparation.model import PreparedModel
 from ignition.preparation.scratch import GraphBufferPool, ScratchArena, scratch_views
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.preparation.tuning_replicas import TuningReplica
+from ignition.planning import (vision_reduction_channel_bytes, vision_reduction_fixed_bytes,
+                               vision_reduction_packet_bytes, vision_reduction_workspace_bytes)
 from ignition.progress import phase
 
 from .config import PAGE_TOKENS, LatentDSparkConfig, padded_width
@@ -51,8 +53,8 @@ from .contract import prepare as prepare_contract
 from .decoder import DecoderStorage, PreparedDecoder, Scratch, retained_auxiliary_rows
 from .pool import ContinuationPool, continuation_layout, page_bytes
 from .weights import ModelWeights
-from .vision import (PATCH_CAPACITIES, FEATURES, HIDDEN, PreparedVision, VisionInputs, VisionScratch,
-                     resolve_reference_attention)
+from .vision import (PATCH_CAPACITIES, FEATURES, FP32_REDUCTION_BYTES, HIDDEN, VISION_LAYOUTS, PreparedVision,
+                     VisionInputs, VisionScratch, reduction_packet_bytes, resolve_reference_attention)
 from .vision_state import PreparedVisionGeneration
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
 
@@ -76,6 +78,16 @@ def _prefill_uses_dma(world_size, rows, hidden):
 def _prefill_reduces_on_ring(capacity):
     """Whether a world-9 prefill graph of this capacity reduces on the copy-engine ring."""
     return capacity > DIRECT_PREFILL_MAX_ROWS
+
+
+def vision_reduction_layout(weights):
+    """The rank's reduction vision layout, or None when it prepares no vision encoder.
+
+    A text-only preparation loads no vision weights, so it has no reduction layout and
+    allocates neither the dedicated channel nor a packet.
+    """
+    vision = weights.vision
+    return None if vision is None or not vision.reduction else vision.layout
 
 
 @dataclass(frozen=True)
@@ -111,6 +123,8 @@ class PreparationConfig:
     block_verification: bool = False
     # Store eligible attention, shared-expert, latent MoE, and DSpark projections as MXFP8.
     online_mxfp8: bool = False
+    # MoonViT preparation layout: the deployed selection, or an explicit nine-rank FP32 reduction.
+    vision_layout: str = "replicated"
     # Shared experts overlap routing and routed experts on an auxiliary stream.
     stream_overlap: bool = True
     # Prefill reduction transport. "fp32-owner-packet" is the lossless ordered FP32 copy-engine
@@ -163,6 +177,13 @@ class PreparationConfig:
         if (len(self.devices) not in (8, 9, 16) or len(set(self.devices)) != len(self.devices)
                 or any(d < 0 for d in self.devices)):
             raise ValueError("Kimi preparation requires eight, nine or sixteen distinct GPUs")
+        if self.vision_layout not in VISION_LAYOUTS:
+            raise ValueError("vision layout must be " + ", ".join(VISION_LAYOUTS))
+        if self.vision_layout != "replicated":
+            if not self.vision:
+                raise ValueError("reduction vision layouts require the vision encoder")
+            if len(self.devices) != 9:
+                raise ValueError("reduction vision layouts are prepared on nine ranks")
         if self.context_parallel_size is not None:
             dcp = self.context_parallel_size
             if type(dcp) is not int or dcp < 1 or len(self.devices) % dcp != 0:
@@ -275,7 +296,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
         peers = None if group is None or package_storage.peer_storage is None else (group, package_storage.peer_storage)
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, online_mxfp8=config.online_mxfp8,
                                     draft_checkpoint=config.draft_checkpoint, peers=peers,
-                                    vision=config.vision, draft_head_quantization=config.draft_head_quantization,
+                                    vision=config.vision, vision_layout=config.vision_layout,
+                                    draft_head_quantization=config.draft_head_quantization,
                                     index_partitioning=(config.dcp_world > 1 and config.dcp_world == shard.world_size),
                                     weight_storage=package_storage.packed_weights())
         if weights.config.model_type == "kimi_k31":
@@ -377,7 +399,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
             if dma_prefill and config.prefill_reduction in ("bf16-direct", "fp24-ring", "mxfp16-ring") and shard.world_size > 1
             else None)
         vision_collectives = {}
-        if config.vision and weights.vision.shard.world_size > 1:
+        if config.vision and not weights.vision.reduction and weights.vision.shard.world_size > 1:
             from .vision import HEAD_SIZE, INTERMEDIATE, VISION_HEADS
 
             # Vision and text execute serially. Reuse channels with identical column geometry.
@@ -389,6 +411,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
                     runtime = create_all_gather_runtime(group, device, max_rows=min(1024, channel_rows),
                         columns=columns, ipc=package_storage.peer_storage)
                 vision_collectives[columns] = runtime
+        # A reduction vision layout reduces padded FP32 owner packets on its own copy-engine channel:
+        # world-9 reduction graphs execute serially, and no text graph or channel shares this ring.
+        vision_reduction = None
+        if vision_reduction_layout(weights) is not None:
+            from ignition.preparation.collectives import create_fp32_reduction_runtime
+
+            vision_reduction = create_fp32_reduction_runtime(group, device, max_bytes=FP32_REDUCTION_BYTES,
+                                                             ipc=package_storage.peer_storage)
         route_collective = (create_route_runtime(group, device, ipc=package_storage.peer_storage)
                             if shard.world_size > 1 else None)
         prefill_route_collective = (create_head_exchange(group, device, max_rows=prefill_gather_rows,
@@ -398,6 +428,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
         dcp_world = config.dcp_world
         if dcp_world > 1 and shard.world_size > 1:
             import torch.distributed as dist
+
             from .dcp import RECORD_BYTES, ContextParallel, ContextShards, dcp_groups
             from .dsa import SELECTION_ROWS, TOPK
 
@@ -460,6 +491,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
             "draft": None if not drafting else weights.config.draft.raw,
             "world_size": shard.world_size,
             **({} if dcp_world == shard.world_size else {"dcp_world": dcp_world}),
+            # A non-default vision layout changes prepared weights, scratch, and graphs; packages
+            # prepared with one must not share a tuning namespace or host prefix tier with another.
+            **({} if config.vision_layout == "replicated" else {"vision_layout": config.vision_layout}),
             "contract": "kimi3.graph-inputs.v1"}, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, collective_tuning=config.collective_tuning, collective_ladder=config.collective_ladder, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
@@ -492,14 +526,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
             cursor = graph_buffers.cursor()
             cursor.zeros(residual_blocks.shape, torch.bfloat16)
             shared_scratch = cursor.zeros((max(0 if not patches else
-                VisionScratch.workspace_elements(max(patches), weights.vision.shard),
+                VisionScratch.workspace_elements(max(patches), weights.vision.shard, weights.vision.layout),
                 sum(rows * columns for rows, columns in text_shapes)),), torch.bfloat16)
             if patches:
                 # Reserve the largest vision slabs before smaller text allocations share their chunks.
                 vision_cursor = graph_buffers.cursor()
                 vision_work = vision_cursor.zeros(shared_scratch.shape, torch.bfloat16)
                 VisionScratch.allocate(max(patches), device, shard=weights.vision.shard,
-                                       work=vision_work, buffers=vision_cursor)
+                                       layout=weights.vision.layout, work=vision_work, buffers=vision_cursor)
                 cursor = graph_buffers.cursor()
                 cursor.zeros(residual_blocks.shape, torch.bfloat16)
                 shared_scratch = cursor.zeros(shared_scratch.shape, torch.bfloat16)
@@ -634,17 +668,26 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
             return PreparedAllGather(source, output, runtime=vision_collectives[output.shape[1]],
                 session=session, coordinator=coordinator, name=name)
 
+        reduce_vision = None
+        if vision_reduction_layout(weights) is not None:
+            from ignition.components.owner_packet_reduce import PreparedFp32Reduction
+
+            def reduce_vision(packet, output, *, name):
+                return PreparedFp32Reduction(packet, output, runtime=vision_reduction, session=session,
+                                             coordinator=coordinator, name=name)
+
         for capacity in reversed(patches):
             name = f"vision{capacity}"
             with scratch_pool:
                 cursor = graph_buffers.cursor()
                 work = cursor.zeros(shared_scratch.shape, torch.bfloat16)
                 vision_storage[capacity] = VisionScratch.allocate(capacity, device, shard=weights.vision.shard,
-                                                                 work=work, buffers=cursor)
+                                                                 layout=weights.vision.layout, work=work,
+                                                                 buffers=cursor)
             encoder = PreparedVision(weights.vision, vision_storage[capacity], vision_inputs,
                 session=session, workspace=arena, name=name, buffers=cursor,
-                gather_factory=vision_gather if weights.vision.shard.world_size > 1 else None,
-                chunk_rows=min(1024, channel_rows))
+                gather_factory=vision_gather if not weights.vision.reduction and weights.vision.shard.world_size > 1 else None,
+                reduction_factory=reduce_vision, chunk_rows=min(1024, channel_rows))
             vision_encoders.append(encoder)
             forward = PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence,
                                                 feature_range=shard.padded_partition(HIDDEN, alignment=64), buffers=cursor)
@@ -702,7 +745,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
     capture_order = (*vision_names, *(name for name in forwards if name not in vision_names))
     capture_catalog = {name: forwards[name] for name in capture_order}
     try:
-        communication = contextlib.nullcontext() if prefill_collective is None else prefill_collective.capture()
+        communication = contextlib.ExitStack()
+        if prefill_collective is not None:
+            communication.enter_context(prefill_collective.capture())
+        if vision_reduction is not None:
+            communication.enter_context(vision_reduction.capture())
         with communication:
             graphs, compiled = capture_forwards(capture_catalog, signatures, session=session, device=device,
                 stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
@@ -740,7 +787,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
         preparation_state_rows=int(pool.memory_capacity[0].item()),
         preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes,
         pages=pages, page_bytes=page_bytes(weights.config), page_tokens=config.page_tokens,
-        kv_bytes=pages * page_bytes(weights.config), completion_output_bytes=completion.nbytes, operator_scratch_bytes=arena.nbytes, graphs=len(graphs),
+        kv_bytes=pages * page_bytes(weights.config), completion_output_bytes=completion.nbytes,
+        operator_scratch_bytes=arena.nbytes, graph_buffer_bytes=graph_buffers.nbytes, graphs=len(graphs),
+        **({} if vision_reduction is None else {
+            "vision_reduction_bytes": vision_reduction_fixed_bytes(weights.vision.layout),
+            "vision_reduction_workspace_bytes": vision_reduction_workspace_bytes(weights.vision.layout),
+            "vision_reduction_packet_bytes": vision_reduction_packet_bytes(patches),
+            "vision_reduction_packets": {str(capacity): reduction_packet_bytes(capacity)
+                                         for capacity in patches},
+            "vision_reduction_channel_bytes": vision_reduction_channel_bytes()}),
         prefill_capacities=prefill_sizes, free_device_bytes=free, total_device_bytes=total,
         headroom_bytes=config.headroom_bytes, tuning=tuning, compiled_decoder=config.compile_decoder)
     if scoring is not None:
@@ -758,6 +813,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         close_resources=(*(() if scoring is None else (scoring,)),
                          *(() if prefill_collective is None else (prefill_collective,)),
+                         *(() if vision_reduction is None else (vision_reduction,)),
                          *(() if context is None or context.index_exchange is None else
                            (context.index_exchange, context.paired_queries))),
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
@@ -771,7 +827,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
         resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards, prefill_storage, context,
                    decode_storage, metadata, compiled, stream, graph_pool, session, coordinator, collective,
                    vocabulary_collective, embedding_collective, router_collective, route_collective, prefill_route_collective,
-                   prefill_collective,
+                   prefill_collective, vision_reduction,
                    vision_inputs, vision_prefill, vision_state, vision_storage, deferred_pool, scratch_pool, shared_scratch, graph_buffers,
                    speculation, context_collective, markov_collective, latent_runtimes,
                    draft_context_collective, convolution_collective, vision_collectives))

@@ -865,3 +865,105 @@ def test_kimi31_cli_prefill_graph_selection_round_trip(tmp_path):
     with pytest.raises(UsageError, match="requires Kimi"):
         planning.fit(SOLO, SOLO.checkpoints[0], (gpu(0, 95),), concurrency=4, reserve_bytes=0,
                      speculation=DRAFTING, prefill_graph_capacities=(128, 4096))
+
+
+KIMI9 = replace(recipe("kimi3", 60, (8, 9)), online_mxfp8=True)
+
+
+def test_reduction_vision_layout_is_explicit_and_keeps_target_mxfp8():
+    nine = tuple(gpu(index, 95) for index in range(9))
+    plan = planning.plan(KIMI9, KIMI9.checkpoints[0], nine, selected=tuple(range(9)),
+                         concurrency=4, reserve_bytes=0, speculation=None,
+                         vision_layout="reduction", online_mxfp8=True)
+    assert plan.vision_layout == "reduction" and plan.online_mxfp8 is True
+    assert plan.to_dict()["vision_layout"] == "reduction"
+    assert plan.to_dict()["online_mxfp8"] is True
+    assert planning.plan(KIMI9, KIMI9.checkpoints[0], nine, selected=tuple(range(9)),
+                         concurrency=4, reserve_bytes=0, speculation=None,
+                         vision_layout="attention-reduction").vision_layout == "attention-reduction"
+
+
+def test_reduction_vision_layout_requires_nine_ranks_and_kimi():
+    eight = tuple(gpu(index, 95) for index in range(8))
+    nine = tuple(gpu(index, 95) for index in range(9))
+    with pytest.raises(CapacityError, match="needs 9 GPUs"):
+        planning.plan(KIMI9, KIMI9.checkpoints[0], eight, selected=tuple(range(8)),
+                      concurrency=4, reserve_bytes=0, speculation=None, vision_layout="reduction")
+    # A direct fit still rejects a non-nine-rank plan with the required-GPU contract.
+    with pytest.raises(UsageError, match="nine ranks"):
+        planning.fit(KIMI9, KIMI9.checkpoints[0], eight, concurrency=4, reserve_bytes=0,
+                     speculation=None, vision_layout="reduction")
+    with pytest.raises(UsageError, match="vision layout"):
+        planning.plan(KIMI9, KIMI9.checkpoints[0], nine, selected=tuple(range(9)),
+                      concurrency=4, reserve_bytes=0, speculation=None, vision_layout="padded")
+    with pytest.raises(UsageError, match="Kimi K3"):
+        planning.plan(PAIR, PAIR.checkpoints[0], (gpu(0, 95), gpu(1, 95)), selected=(0, 1),
+                      concurrency=4, reserve_bytes=0, speculation=None, vision_layout="reduction")
+    text = replace(KIMI9, language_model_only=True)
+    with pytest.raises(UsageError, match="vision encoder"):
+        planning.plan(text, text.checkpoints[0], nine, selected=tuple(range(9)),
+                      concurrency=4, reserve_bytes=0, speculation=None,
+                      language_model_only=True, vision_layout="reduction")
+
+
+def test_reduction_vision_layout_auto_selects_only_the_nine_rank_candidate():
+    eight = tuple(gpu(index, 95) for index in range(8))
+    nine = tuple(gpu(index, 95) for index in range(9))
+    for layout in ("reduction", "attention-reduction"):
+        plan = planning.plan(KIMI9, KIMI9.checkpoints[0], nine, selected=None,
+                             concurrency=4, reserve_bytes=0, speculation=None, vision_layout=layout)
+        assert plan.world_size == 9 and plan.vision_layout == layout
+    # Automatic selection reports the required nine GPUs instead of rejecting an eight-rank plan.
+    with pytest.raises(CapacityError, match="needs 9"):
+        planning.plan(KIMI9, KIMI9.checkpoints[0], eight, selected=None,
+                      concurrency=4, reserve_bytes=0, speculation=None, vision_layout="reduction")
+
+
+@pytest.mark.parametrize("layout,workspace", (
+    ("reduction", 58_720_256),
+    ("attention-reduction", 134_217_728),
+))
+def test_reduction_vision_layout_accounts_for_workspace_packets_and_channel(layout, workspace):
+    from ignition.recipes.kimi3.vision import PATCH_CAPACITIES, reduction_packet_bytes
+
+    nine = tuple(gpu(index, 95) for index in range(9))
+    settings = dict(selected=tuple(range(9)), concurrency=4, reserve_bytes=0, speculation=None)
+    replicated = planning.plan(KIMI9, KIMI9.checkpoints[0], nine, vision_layout="replicated", **settings)
+    reduced = planning.plan(KIMI9, KIMI9.checkpoints[0], nine, vision_layout=layout, **settings)
+    packets = sum(reduction_packet_bytes(capacity) for capacity in PATCH_CAPACITIES)
+    channel = planning.vision_reduction_channel_bytes()
+    expected = planning.vision_reduction_workspace_bytes(layout) + packets + channel
+    # Every captured capacity's 89,210,880 packet bytes plus the 123,103,232-byte channel and
+    # the layout's 16,384-patch workspace (4,096 or 1,792 BF16 channels per patch).
+    assert planning.vision_reduction_workspace_bytes(layout) == workspace
+    assert planning.vision_reduction_packet_bytes() == packets == 89_210_880
+    assert expected == workspace + 89_210_880 + 123_103_232
+    assert channel == 119_373_824 + 3_729_408
+    assert planning.vision_reduction_fixed_bytes(layout) == expected
+    assert planning.vision_reduction_fixed_bytes("replicated") == 0
+    assert replicated.vision_reduction_bytes == 0
+    assert reduced.vision_reduction_bytes == expected
+    assert "vision_reduction_bytes" not in replicated.to_dict()
+    assert reduced.to_dict()["vision_reduction_bytes"] == expected
+    assert reduced.fixed_bytes == replicated.fixed_bytes + expected
+    assert reduced.pages < replicated.pages
+    assert reduced.pages == (reduced.supply_bytes - reduced.fixed_bytes) // reduced.costs.page_bytes
+
+
+def test_vision_layout_flows_through_fit_plan_and_derive():
+    import inspect
+
+    from ignition.cli.preparation import derive as cli_derive
+
+    for function in (planning.fit, planning.plan, cli_derive):
+        assert "vision_layout" in inspect.signature(function).parameters
+    assert planning.Plan.__dataclass_fields__["vision_layout"].default == "replicated"
+    assert planning.VISION_LAYOUTS == ("replicated", "attention-reduction", "reduction")
+
+
+def test_vision_layout_flag_reaches_the_plan_namespace():
+    from ignition.cli import _parser
+
+    args = _parser().parse_args(["export", "kimi-k3", "--vision-layout", "reduction"])
+    assert args.vision_layout == "reduction"
+    assert _parser().parse_args(["export", "kimi-k3"]).vision_layout is None

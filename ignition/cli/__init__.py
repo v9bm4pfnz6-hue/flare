@@ -202,6 +202,13 @@ def _preparation_arguments(running, *, model_default="defaults.model"):
                           help="prefill gather transport: pushes from b12x kernels, or the copy-engine ring"
                                " that reduces the same graphs for segments of at least half a mebibyte per"
                                " rank (the same bytes); Kimi K3/K3.1 only")
+    advanced.add_argument("--vision-layout", choices=("replicated", "attention-reduction", "reduction"),
+                          help="MoonViT preparation layout: the deployed selection (replicated BF16 encoder,"
+                               " or the MXFP8 rank partition with --online-mxfp8), or an explicit nine-rank"
+                               " layout with FP32 local partials, an FP32 cross-rank reduction and one BF16"
+                               " rounding; the MoonViT encoder then stays at BF16 checkpoint precision while"
+                               " --online-mxfp8 still converts the target and draft projections;"
+                               " Kimi K3/K3.1 only (default: replicated)")
     advanced.add_argument("--native-dense-activations", action="store_true",
                           help="use quantized activations instead of auto precision for dense projections:"
                                " A8 for FP8 weights and A4 for FP4 weights; explicit recipe precision is retained")

@@ -158,6 +158,36 @@ def create_dma_all_reduce_runtime(group, device, *, max_tokens, hidden_size, ipc
                         **({"mxfp16_ring": True} if mxfp16_ring else {}))
 
 
+def create_fp32_reduction_runtime(group, device, *, max_bytes, ipc=None):
+    """Allocate the dedicated FP32 owner-packet ring for the nine-rank vision reduction.
+
+    The channel keeps the ring's ordered FP32 reduce-scatter and its all-gather phase
+    rounds every fully reduced owner chunk to BF16 exactly once (`bf16_gather`). A
+    caller that stores the reduced FP32 packet in BF16 therefore observes the bits the
+    ring forwarded, and the gather wire carries half the payload. The channel takes no
+    compressed wire mode, tree topology, BF16 first hop or direct ring mode.
+
+    `max_bytes` is the byte extent of the largest padded owner packet, not a token and
+    column count. The nine-rank vision reduction pads `ceil(P / 9) * 9` rows of 1024
+    FP32 columns, so its largest capacity (P = 16,384) needs 16,389 * 1024 * 4 =
+    67,129,344 bytes. The ring addresses every rank's shard as whole eight-element
+    FP32 groups, so that full-capacity packet must divide into `world_size * 8`
+    elements. b12x sizes the channel's slab and BF16 broadcast stage from `max_bytes`
+    and rejects a capacity that cannot serve a packet of that extent.
+    """
+    from b12x.comm.pcie import DmaAllReduce
+
+    if type(max_bytes) is not int or max_bytes <= 0 or max_bytes % 16:
+        raise ValueError("FP32 reduction capacity must be a positive multiple of 16 bytes")
+    world_size = dist.get_world_size(group)
+    if world_size != 9:
+        raise ValueError("the FP32 reduction channel serves the nine-rank vision reduction")
+    if max_bytes % (world_size * 8 * 4):
+        raise ValueError("FP32 reduction capacity must hold whole eight-element FP32 groups on every rank")
+    return DmaAllReduce(exchange_group=group, device=device, max_bytes=max_bytes, ipc=ipc,
+                        fp8="", bf16_gather=True, bf16_first_hop=False)
+
+
 def create_head_exchange(group, device, *, max_rows, heads, head_dim, query_head_dim=None, ipc=None):
     """Allocate b12x staging for all-gathering head shards and LSE-combining partial attention.
 

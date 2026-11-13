@@ -114,6 +114,10 @@ message RebuildManifest {
   string collective_ladder_json = 26;
   // Preparation-only routed W4A16 decode/verification with calibrated A4 prefill.
   bool force_moe_decode_a16 = 27;
+  // Preparation-only MoonViT layout; empty is the default replicated layout.
+  // Non-default layouts change prepared weights, scratch, and graphs, so packages
+  // with different effective layouts must not be combined.
+  string vision_layout = 28;
 }
 message RebuildSpeculation {
   uint32 draft_tokens = 1;

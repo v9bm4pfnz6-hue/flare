@@ -2650,13 +2650,26 @@ fn engram_semantics_compatible(
     Ok(())
 }
 
+/// Returns the effective MoonViT layout of one rebuild manifest.
+///
+/// Manifests written before the field existed have no layout; their effective
+/// layout is the default `replicated` one, so they remain loadable and combinable.
+fn rebuild_vision_layout(manifest: &runtime::RebuildManifest) -> &str {
+    if manifest.vision_layout.is_empty() {
+        "replicated"
+    } else {
+        manifest.vision_layout.as_str()
+    }
+}
+
 /// Compares the semantic preparation inputs of two rebuild manifests.
 ///
 /// Tensor-parallel size, capacity, concurrency, chunking, and speculative shape
 /// settings legitimately differ between deployments; checkpoint identity,
-/// recipe packing, quantization/preparation switches, and target architecture
-/// must agree. Preparer source revisions may differ because each deployment
-/// retains its own `source_identity`; only the declared semantics must match.
+/// recipe packing, quantization/preparation switches, the effective MoonViT
+/// vision layout, and target architecture must agree. Preparer source revisions
+/// may differ because each deployment retains its own `source_identity`; only
+/// the declared semantics must match.
 fn rebuild_compatible(
     a: &Option<runtime::RebuildManifest>,
     b: &Option<runtime::RebuildManifest>,
@@ -2683,6 +2696,7 @@ fn rebuild_compatible(
         && a.online_mxfp8 == b.online_mxfp8
         && a.language_model_only == b.language_model_only
         && a.mla_compute_mode == b.mla_compute_mode
+        && rebuild_vision_layout(a) == rebuild_vision_layout(b)
         && speculation(&a.speculation) == speculation(&b.speculation)
 }
 
@@ -6989,7 +7003,7 @@ mod tests {
             second_identity
         );
 
-        let semantic_cases: [(&str, fn(&mut runtime::RebuildManifest)); 8] = [
+        let semantic_cases: [(&str, fn(&mut runtime::RebuildManifest)); 9] = [
             ("checkpoint-repository", |value| value.checkpoint_repository = "other/model".into()),
             ("checkpoint-revision", |value| value.checkpoint_revision = "other".into()),
             ("local-checkpoint", |value| value.local_checkpoint = true),
@@ -7000,6 +7014,7 @@ mod tests {
             ("online-mxfp8", |value| value.online_mxfp8 = false),
             ("language-model-only", |value| value.language_model_only = true),
             ("mla-compute-mode", |value| value.mla_compute_mode = "sparse".into()),
+            ("vision-layout", |value| value.vision_layout = "reduction".into()),
         ];
         for (label, change) in semantic_cases {
             let first = rebuild("same-code");
@@ -7024,6 +7039,31 @@ mod tests {
             );
         }
 
+        let first = {
+            let mut value = rebuild("same-code");
+            value.vision_layout = "reduction".into();
+            value
+        };
+        let mut second = rebuild("same-code");
+        second.vision_layout = "attention-reduction".into();
+        let (tp1, tp2) = publish_pair("vision-layout-pair", first, second);
+        let output = scratch.join("vision-layout-pair-combined");
+        let layout_error = combine(&CombineRequest {
+            sources: &[tp1, tp2],
+            output: &output,
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .expect_err("different non-default vision layouts must reject");
+        assert_eq!(
+            layout_error.to_string(),
+            "source deployments disagree on checkpoint or preparation semantics",
+            "vision layout: {layout_error}"
+        );
+
         let first = rebuild("same-code");
         let mut second = rebuild("same-code");
         second.speculation.as_mut().unwrap().history_drafts = true;
@@ -7044,6 +7084,32 @@ mod tests {
             "source deployments disagree on checkpoint or preparation semantics",
             "speculation: {speculation_error}"
         );
+    }
+
+    #[test]
+    fn rebuild_compatibility_compares_effective_vision_layout() {
+        let manifest = |layout: &str| {
+            let mut value = runtime::RebuildManifest::default();
+            value.vision_layout = layout.into();
+            value
+        };
+        // Manifests written before the field existed combine with explicit defaults.
+        assert!(rebuild_compatible(
+            &Some(manifest("")),
+            &Some(manifest("replicated"))
+        ));
+        assert!(rebuild_compatible(
+            &Some(manifest("reduction")),
+            &Some(manifest("reduction"))
+        ));
+        assert!(!rebuild_compatible(
+            &Some(manifest("")),
+            &Some(manifest("reduction"))
+        ));
+        assert!(!rebuild_compatible(
+            &Some(manifest("reduction")),
+            &Some(manifest("attention-reduction"))
+        ));
     }
 
     #[test]

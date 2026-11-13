@@ -62,6 +62,7 @@ def prepare_variant(snapshot, plan, *, bootstrap, draft_repository, draft_revisi
         context_parallel_size=getattr(plan, "context_parallel_size", None),
         prefill_reduction=getattr(plan, "prefill_reduction", "fp32-owner-packet"),
         prefill_gather=getattr(plan, "prefill_gather", "kernel"),
+        vision_layout=getattr(plan, "vision_layout", "replicated"),
         vision=not plan.language_model_only, **drafting)
     if plan.world_size == 1:
         return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, package_storage=package_storage)

@@ -1070,7 +1070,18 @@ MoonViT and store its projections as MXFP8. Nine ranks cannot partition its
 4,096-channel MLP into aligned shards, so each rank keeps the complete BF16
 encoder, computes every image feature locally, and publishes the columns of its
 padded hidden partition. The captured patch capacities end at 16,384 patches
-(4,096 image tokens); a larger image is rejected. `--no-mtp` omits draft weights
+(4,096 image tokens); a larger image is rejected.
+
+`--vision-layout attention-reduction` and `--vision-layout reduction` prepare the
+research-only nine-rank reduction layouts. They keep exact BF16 checkpoint slices
+of the attention projections (and, in the full layout, the MLP), write one local
+FP32 partial per reduced output projection, reduce those partials over a dedicated
+FP32 copy-engine channel with a single BF16 rounding of the completed sum, and
+store the result in the unchanged residual path. The encoder stays BF16 even when
+`--online-mxfp8` converts target and draft projections; the layout is recorded in
+the model identity, so packages of different layouts cannot share a tuning
+namespace or weight cache. Neither layout is numerically or performance
+qualified; the default keeps the deployed replicated encoder. `--no-mtp` omits draft weights
 and history; loading an existing package with `--mtp-draft-tokens 0` retains
 the prepared layout and selects ordinary execution.
 

@@ -111,3 +111,27 @@ def test_rebuild_manifest_records_collective_selection(mode):
     manifest = ParseDict(from_plan(model, plan, compiled_forwards=True), proto.RebuildManifest())
     restored = proto.RebuildManifest.FromString(manifest.SerializeToString())
     assert restored.collective_tuning == mode
+
+
+def test_rebuild_manifest_records_non_default_vision_layout_only(monkeypatch):
+    from dataclasses import replace
+    from google.protobuf.json_format import ParseDict
+    from ignition import planning
+    from ignition.preparation.rebuild_manifest import from_plan
+    from ignition.recipes import ResolvedModel
+    from tests.cli.test_planning import KIMI9, gpu
+
+    monkeypatch.setattr("ignition.preparation.source_identity.source_identity", lambda: "test-source")
+    nine = tuple(gpu(index, 95) for index in range(9))
+    plan = planning.plan(KIMI9, KIMI9.checkpoints[0], nine, selected=tuple(range(9)),
+                         concurrency=4, reserve_bytes=0, speculation=None)
+    assert plan.vision_layout == 'replicated'
+    model = ResolvedModel(plan.recipe, plan.checkpoint)
+    default = from_plan(model, plan, compiled_forwards=True)
+    assert 'vision_layout' not in default
+    # An existing manifest without the field loads as the default replicated layout.
+    assert ParseDict(default, proto.RebuildManifest()).vision_layout == ''
+    for layout in ('attention-reduction', 'reduction'):
+        manifest = ParseDict(from_plan(model, replace(plan, vision_layout=layout), compiled_forwards=True),
+                             proto.RebuildManifest())
+        assert manifest.vision_layout == layout

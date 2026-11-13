@@ -36,7 +36,8 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None, online_mxfp8=False,
-             peers=None, vision=True, draft_head_quantization=None, index_partitioning=False, weight_storage=None):
+             peers=None, vision=True, vision_layout="replicated", draft_head_quantization=None,
+             index_partitioning=False, weight_storage=None):
         """``peers``, a host's Gloo group and peer storage, reads column-sharded projections once per host.
 
         ``draft_checkpoint`` loads the declared sliding-window or full-context MLA DSpark model.
@@ -64,13 +65,15 @@ class ModelWeights:
                                for key, value in layer.items()})
                 del layer
         if vision:
-            from .vision import VisionWeights, encoder_shard
+            from .vision import VisionWeights, select_vision_layout
             # Preserve the replicated BF16 checkpoint path. Sharded vision uses
             # packed MXFP8 projections and an unpartitioned attention schedule;
             # a rank count that does not divide MoonViT's extents keeps the replicated encoder.
-            vision_shard = encoder_shard(shard, online_mxfp8)
-            vision = pack(VisionWeights.load(manifest, device, progress=progress,
-                                        shard=vision_shard, online_mxfp8=vision_shard is not None))
+            # A reduction layout slices the same BF16 checkpoint matrices at nine ranks.
+            layout = select_vision_layout(shard, online_mxfp8, vision_layout)
+            vision_shard = None if layout == "replicated" else shard
+            vision = pack(VisionWeights.load(manifest, device, progress=progress, shard=vision_shard,
+                                        online_mxfp8=layout == "mxfp8-sharded", layout=layout))
         else:
             vision = None
         draft = None

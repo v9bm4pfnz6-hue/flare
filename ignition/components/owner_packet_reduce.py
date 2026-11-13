@@ -262,3 +262,79 @@ class PreparedOwnerPacketAllReduce:
         if self.padded is not None:
             self.output.view(-1).copy_(self.padded[: self.output.numel()])
         return self.output
+
+
+class PreparedFp32Reduction:
+    """In-place ordered FP32 reduction of one padded owner packet on a BF16-gather ring.
+
+    The packet is a contiguous FP32 matrix of whole owner chunks per rank:
+    `world_size * ceil(rows / world_size)` rows, where the first `rows` rows hold this
+    rank's local FP32 partials and the remaining padding rows hold zero on every rank.
+    The complete padded packet is reduced in place by the existing PreparedAllReduce
+    capture operation: the channel keeps the ring's ordered FP32 reduce-scatter and its
+    all-gather phase rounds each fully reduced owner chunk to BF16 exactly once and
+    forwards those bits. Every payload value the ring returns is therefore already the
+    BF16 value a caller stores, and the final copy into `output` changes no bits. Only
+    the packet's leading `rows` rows are stored; padding rows are never read.
+
+    No scratch or staging exists: the caller owns the packet and the BF16 output, and
+    they must be disjoint. Calls sharing the channel serialize, so a graph that reuses
+    one packet buffer across reductions must order those reductions after each other.
+
+    `source` is the padded FP32 packet, `output` the BF16 payload prefix; the arguments
+    after `output` are keyword-only. `__call__` takes no argument, or a view of the prepared
+    packet with the same storage, dtype, device, and element count (any shape).
+    """
+
+    def __init__(self, source, output, *, runtime, session, coordinator, name):
+        if not isinstance(runtime, DmaAllReduce):
+            raise ValueError("FP32 owner-packet reduction requires a prepared DMA ring")
+        if getattr(runtime, "tree", None) is not None or getattr(runtime, "direct_mode", ""):
+            raise ValueError("FP32 owner-packet reduction requires a ring channel, not a tree or direct channel")
+        if getattr(runtime, "bf16_first_hop", False):
+            raise ValueError("FP32 owner-packet reduction must not send the first reduce hop as BF16")
+        if not getattr(runtime, "bf16_gather", False):
+            raise ValueError("FP32 owner-packet reduction requires a channel with BF16 gather semantics")
+        if (source.ndim != 2 or source.numel() == 0 or source.dtype != torch.float32
+                or not source.is_contiguous()):
+            raise ValueError("FP32 owner-packet reduction requires a contiguous FP32 packet")
+        if (output.ndim != 2 or output.dtype != torch.bfloat16 or not output.is_contiguous()
+                or output.device != source.device or output.shape[1] != source.shape[1]
+                or not 0 < output.shape[0] <= source.shape[0]):
+            raise ValueError("FP32 owner-packet reduction requires a contiguous BF16 payload "
+                             "whose rows are a prefix of the packet's")
+        world = runtime.world_size
+        if world < 2:
+            raise ValueError("FP32 owner-packet reduction requires at least two ranks")
+        if source.shape[0] != -(-output.shape[0] // world) * world:
+            raise ValueError("FP32 owner-packet reduction requires the packet to hold exactly "
+                             "the payload's padded owner chunks")
+        if source.numel() % (world * 8):
+            raise ValueError("FP32 owner-packet reduction requires whole eight-element FP32 groups per rank")
+        if source.nbytes > runtime.max_bytes:
+            raise ValueError("FP32 owner-packet reduction requires a packet within the channel's capacity")
+        if source.data_ptr() % 16 or output.data_ptr() % 16:
+            raise ValueError("FP32 owner-packet reduction requires 16-byte aligned storage")
+        source_end = source.data_ptr() + source.nbytes
+        output_end = output.data_ptr() + output.nbytes
+        if source.data_ptr() < output_end and output.data_ptr() < source_end:
+            raise ValueError("FP32 owner-packet reduction requires disjoint packet and output storage")
+
+        self.packet, self.output = source, output
+        self.rows, self.columns = output.shape
+        self.world, self.padded_rows = world, source.shape[0]
+        # One in-place capture call over the whole padded packet; the ring's owner
+        # rounding is the only conversion, and the final store below observes it.
+        self.reduce_source = source.view(world, -1)
+        self.reduce = PreparedAllReduce(self.reduce_source, self.reduce_source, runtime=runtime,
+                                        session=session, coordinator=coordinator, name=name)
+
+    def __call__(self, packet=None):
+        if packet is not None and (packet.dtype != self.packet.dtype
+                                   or packet.device != self.packet.device
+                                   or packet.data_ptr() != self.packet.data_ptr()
+                                   or packet.numel() != self.packet.numel()):
+            raise ValueError("FP32 owner-packet reduction requires a view of the packet it was prepared for")
+        self.reduce(self.reduce_source)
+        self.output.copy_(self.packet[: self.rows])
+        return self.output

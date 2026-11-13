@@ -49,6 +49,102 @@ def partitions_evenly(shard):
     return not (INTERMEDIATE % (world * 128) or 1024 % (world * 64) or HIDDEN % (world * 64))
 
 
+# MoonViT preparation layouts. "replicated" keeps the deployed selection: the MXFP8 rank partition
+# when online conversion applies and the projection extents divide, otherwise the complete BF16
+# encoder on every rank. The reduction layouts partition attention and (in "reduction") the MLP with
+# exact BF16 checkpoint slices at nine ranks, compute local projection partials in FP32, reduce them
+# in FP32 over the copy-engine ring, and round the completed sum once to BF16.
+VISION_LAYOUTS = ("replicated", "attention-reduction", "reduction")
+REDUCTION_LAYOUTS = VISION_LAYOUTS[1:]
+REDUCTION_WORLD = 9
+# One reduction packet holds a local partial matrix: 1,024 MoonViT hidden columns of FP32 values.
+REDUCTION_COLUMNS = 1024
+# The 4,096-row fc0 slice: eight 448-row ranks and a 512-row last rank cover it exactly, so the
+# local GEMM keeps its logical N and the reduction keeps the 1,024 output columns.
+MLP_ROWS = 448
+
+
+def select_vision_layout(shard, online_mxfp8, layout="replicated"):
+    """Select the MoonViT preparation layout of one rank.
+
+    "replicated" keeps the deployed selection. The reduction layouts are explicit: they require
+    nine ranks and BF16 checkpoint precision because they slice, rather than convert, the checkpoint
+    matrices, and they reduce FP32 partials through a caller-owned copy-engine channel.
+    """
+    if layout not in VISION_LAYOUTS:
+        raise ValueError("vision layout must be " + ", ".join(VISION_LAYOUTS))
+    if layout in REDUCTION_LAYOUTS:
+        if shard.world_size != REDUCTION_WORLD:
+            raise ValueError("vision reduction layouts are prepared only on nine ranks")
+        return layout
+    return "mxfp8-sharded" if encoder_shard(shard, online_mxfp8) is not None else "replicated"
+
+
+def reduction_rows(patches):
+    """Rows of one rank's padded FP32 reduction packet.
+
+    The copy-engine ring addresses eight-element FP32 groups of each rank's shard, so a packet
+    stores ceil(patches / 9) * 9 rows of 1,024 columns: the local partials in the first patches
+    rows and a zero tail that only the transport carries. Every element of one packet is reduced by
+    the ring; the tail's results are never copied into an activation.
+    """
+    if type(patches) is not int or patches <= 0:
+        raise ValueError("vision reduction packets require a positive patch capacity")
+    rows = -(-patches // REDUCTION_WORLD) * REDUCTION_WORLD
+    if rows * REDUCTION_COLUMNS % (REDUCTION_WORLD * 8):
+        raise ValueError("vision reduction packets must cover whole eight-element FP32 groups")
+    return rows
+
+
+def reduction_packet_bytes(patches):
+    """Bytes of the padded FP32 packet of one patch capacity: the channel must cover the largest."""
+    return reduction_rows(patches) * REDUCTION_COLUMNS * 4
+
+
+#: The dedicated vision channel's capacity: the padded FP32 packet of the largest captured capacity.
+FP32_REDUCTION_BYTES = reduction_packet_bytes(PATCH_CAPACITIES[-1])
+
+
+def mlp_row_range(shard):
+    """The exact fc0 rows of one reduction-layout rank: 448 on ranks 0-7 and 512 on rank 8."""
+    if shard.world_size != REDUCTION_WORLD:
+        raise ValueError("vision reduction layouts are prepared only on nine ranks")
+    first = shard.rank * MLP_ROWS
+    rows = INTERMEDIATE - (shard.world_size - 1) * MLP_ROWS if shard.rank == shard.world_size - 1 else MLP_ROWS
+    return first, first + rows
+
+
+def reference_attention_required(layout, packed_partition, heads):
+    """Whether a preparation must tune and inherit the unpartitioned twelve-head schedule.
+
+    BF16 tile-probability rounding depends on the attention reduction tile, so a layout that
+    executes fewer than twelve heads per rank inherits the unpartitioned schedule's selection.
+    """
+    return packed_partition or (layout in REDUCTION_LAYOUTS and heads < VISION_HEADS)
+
+
+def reduction_partitions(name, shard, *, mlp):
+    """Exact BF16 checkpoint slices of one reduction-layout rank.
+
+    Attention keeps head-complete rows of the fused QKV matrix and the matching input columns of
+    the output projection. The full layout additionally takes the exact fc0 rows and the matching
+    fc1 input columns of the same range, so the local MLP consumes its own activation slice.
+    """
+    first, last = head_range(shard)
+    head_columns = first * HEAD_SIZE, last * HEAD_SIZE
+    if name.endswith('.wqkv.weight'):
+        return tuple((offset + head_columns[0], offset + head_columns[1])
+                     for offset in (0, VISION_HEADS * HEAD_SIZE, 2 * VISION_HEADS * HEAD_SIZE)), None
+    if name.endswith('.wo.weight'):
+        return (None,), head_columns
+    if mlp and name.endswith('.mlp.fc0.weight'):
+        return (mlp_row_range(shard),), None
+    if mlp and name.endswith('.mlp.fc1.weight'):
+        rows = mlp_row_range(shard)
+        return (None,), rows
+    return None
+
+
 def encoder_shard(shard, online_mxfp8):
     """The MoonViT partition prepared beside a decoder shard, or None for the replicated encoder.
 
@@ -81,11 +177,32 @@ def projection_partitions(name, shard):
 
 @dataclass(frozen=True)
 class VisionWeights:
+    """MoonViT tensors in one prepared layout.
+
+    layout is "replicated" (the complete BF16 encoder on every rank), "mxfp8-sharded" (packed MXFP8
+    projections partitioned beside a divisible decoder shard), or "attention-reduction" / "reduction"
+    (exact BF16 slices reduced through FP32 partials). shard is the partition the tensors were
+    prepared with, which is the decoder shard for a reduction layout.
+    """
     tensors: dict[str, object]
     shard: TensorParallelShard = TensorParallelShard(0, 1)
+    layout: str | None = None
+
+    def __post_init__(self):
+        layout = self.layout
+        if layout is None:
+            layout = "mxfp8-sharded" if self.shard.world_size > 1 else "replicated"
+        if layout not in ("replicated", "mxfp8-sharded", *REDUCTION_LAYOUTS):
+            raise ValueError("unknown MoonViT preparation layout")
+        object.__setattr__(self, "layout", layout)
+
+    @property
+    def reduction(self):
+        """Whether the layout reduces FP32 local partials across ranks."""
+        return self.layout in REDUCTION_LAYOUTS
 
     @classmethod
-    def load(cls, manifest, device, progress=None, *, shard=None, online_mxfp8=False):
+    def load(cls, manifest, device, progress=None, *, shard=None, online_mxfp8=False, layout="replicated"):
         """Load head and MLP partitions before optional MXFP8 conversion.
 
         Conversion covers attention QKV/output, encoder MLPs and merger linears.
@@ -93,11 +210,20 @@ class VisionWeights:
         Omitting ``shard`` retains the replicated encoder layout.
         """
         shard = TensorParallelShard(0, 1) if shard is None else shard
-        shard.partition(INTERMEDIATE, alignment=128)
+        # The plan's online MXFP8 conversion applies to the target and draft model; a MoonViT
+        # reduction layout always keeps the checkpoint's BF16 projections.
+        convert = online_mxfp8 and layout not in REDUCTION_LAYOUTS
+        if layout in REDUCTION_LAYOUTS:
+            if shard.world_size != REDUCTION_WORLD:
+                raise ValueError("vision reduction layouts are prepared only on nine ranks")
+            partition = lambda name: reduction_partitions(name, shard, mlp=layout == "reduction")
+        else:
+            shard.partition(INTERMEDIATE, alignment=128)
+            partition = lambda name: projection_partitions(name, shard)
         tensors = {}
         with DirectWeightLoader(manifest, device, prefixes=('vision_tower.', 'mm_projector.'), progress=progress) as loader:
             for name in sorted(loader._selected_names()):
-                partitions = projection_partitions(name, shard)
+                partitions = partition(name)
                 if partitions is None:
                     tensors[name] = loader.load_tensor(name)
                     continue
@@ -116,10 +242,11 @@ class VisionWeights:
                     slice(*(columns or (0, source.shape[1]))))) for extent in rows)
                 weight = pieces[0] if len(pieces) == 1 else torch.cat(pieces)
                 del pieces
-                if online_mxfp8:
+                if convert:
                     weight = quantize_bf16_linear_as_mxfp8(weight, retain_scale_rows=False)
                 tensors[name] = weight
-        return cls(tensors, shard)
+        return cls(tensors, shard, layout if layout in REDUCTION_LAYOUTS
+                   else ("mxfp8-sharded" if shard.world_size > 1 else "replicated"))
 
 
 @dataclass(frozen=True)
@@ -151,6 +278,13 @@ class VisionInputs:
 
 @dataclass(frozen=True)
 class VisionScratch:
+    """Caller-owned MoonViT storage of one patch capacity and preparation layout.
+
+    Attention output, MLP output, and the merger staging alias serially. A reduction layout also
+    owns one padded FP32 owner packet whose leading patch rows hold local partials and whose zero
+    tail only the ring carries; other layouts hold an empty storage.
+    """
+
     patches: torch.Tensor
     hidden: torch.Tensor
     qkv: torch.Tensor
@@ -165,24 +299,52 @@ class VisionScratch:
     activated: torch.Tensor
     output: torch.Tensor
     normalized: torch.Tensor
+    reduction: torch.Tensor | None = None
 
     @staticmethod
-    def workspace_elements(patches, shard=None):
+    def workspace_elements(patches, shard=None, layout="replicated"):
         shard = TensorParallelShard(0, 1) if shard is None else shard
-        shard.partition(INTERMEDIATE, alignment=128)
+        if layout not in VISION_LAYOUTS:
+            raise ValueError("vision layout must be " + ", ".join(VISION_LAYOUTS))
         if type(patches) is not int or patches <= 0 or patches % 4:
             raise ValueError("vision patch capacity must be a positive multiple of four")
         heads = -(-VISION_HEADS // shard.world_size)
-        return max(patches * width for width in (588, 3 * heads * HEAD_SIZE,
-                   INTERMEDIATE // shard.world_size, INTERMEDIATE // 4, HIDDEN // 4))
+        if layout in REDUCTION_LAYOUTS:
+            if shard.world_size != REDUCTION_WORLD:
+                raise ValueError("vision reduction layouts are prepared only on nine ranks")
+            # The merger stays replicated. The attention-only layout keeps the MLP complete; the
+            # full layout's largest local slice is the last rank's.
+            intermediate = (INTERMEDIATE if layout == "attention-reduction"
+                            else INTERMEDIATE - (shard.world_size - 1) * MLP_ROWS)
+        else:
+            shard.partition(INTERMEDIATE, alignment=128)
+            intermediate = INTERMEDIATE // shard.world_size
+        return max(patches * width for width in (588, 3 * heads * HEAD_SIZE, intermediate,
+                   INTERMEDIATE // 4, HIDDEN // 4))
 
     @classmethod
-    def allocate(cls, patches, device, *, shard=None, work=None, buffers=None):
+    def allocate(cls, patches, device, *, shard=None, layout="replicated", work=None, buffers=None):
         shard = TensorParallelShard(0, 1) if shard is None else shard
-        first, last = head_range(shard)
-        heads = last - first
-        intermediate = INTERMEDIATE // shard.world_size
-        elements = cls.workspace_elements(patches, shard)
+        if layout not in VISION_LAYOUTS:
+            raise ValueError("vision layout must be " + ", ".join(VISION_LAYOUTS))
+        reduction = layout in REDUCTION_LAYOUTS
+        if reduction:
+            if shard.world_size != REDUCTION_WORLD:
+                raise ValueError("vision reduction layouts are prepared only on nine ranks")
+            first, last = head_range(shard)
+            heads = last - first
+            heads_max = -(-VISION_HEADS // shard.world_size)
+            intermediate = (INTERMEDIATE if layout == "attention-reduction"
+                            else INTERMEDIATE - (shard.world_size - 1) * MLP_ROWS
+                            if shard.rank == shard.world_size - 1 else MLP_ROWS)
+        else:
+            shard.partition(INTERMEDIATE, alignment=128)
+            first, last = head_range(shard)
+            heads = last - first
+            # The attention storage reserves the widest local head partition on every rank.
+            heads_max = -(-VISION_HEADS // shard.world_size)
+            intermediate = INTERMEDIATE // shard.world_size
+        elements = cls.workspace_elements(patches, shard, layout)
         def zeros(*shape):
             return (torch.zeros(shape, dtype=torch.bfloat16, device=device) if buffers is None
                     else buffers.zeros(shape, torch.bfloat16))
@@ -191,22 +353,31 @@ class VisionScratch:
                 or work.dtype != torch.bfloat16 or work.device != torch.device(device)):
             raise ValueError("vision workspace requires contiguous BF16 storage for its projection and merge capacities")
         projected = zeros(patches, 1024)
-        # Reserve identical pool offsets on all ranks, including the smaller and empty head shards.
-        attention_width = patches * -(-VISION_HEADS // shard.world_size) * HEAD_SIZE
+        # Reserve identical pool offsets on all ranks, including the smaller head shards.
+        attention_width = patches * heads_max * HEAD_SIZE
         attention_storage = zeros(max(3 * attention_width, patches * 1024))
         attention = attention_storage[:3 * attention_width].view(3, attention_width)
         q, k, v = (plane[:patches * heads * HEAD_SIZE].view(patches, heads, HEAD_SIZE) for plane in attention)
         def view(rows, width):
             return work[:rows * width].view(rows, width)
+        packet = None
+        if reduction:
+            shape = (reduction_rows(patches), REDUCTION_COLUMNS)
+            packet = (torch.zeros(shape, dtype=torch.float32, device=device) if buffers is None
+                      else buffers.zeros(shape, torch.float32))
+        merger = INTERMEDIATE if reduction else intermediate
         # Patch projection, attention output, MLP activation, and spatial merging execute serially.
         return cls(view(patches, 588), projected, view(patches, 3 * heads * HEAD_SIZE), q, k, v,
             view(patches, heads * HEAD_SIZE), projected, view(patches, intermediate), projected,
-            view(patches // 4, INTERMEDIATE), projected.view(-1)[:patches // 4 * intermediate].view(patches // 4, intermediate),
-            view(patches // 4, HIDDEN), attention_storage[:patches * 1024].view(patches, 1024))
+            view(patches // 4, INTERMEDIATE), projected.view(-1)[:patches // 4 * merger].view(patches // 4, merger),
+            view(patches // 4, HIDDEN), attention_storage[:patches * 1024].view(patches, 1024), packet)
 
     def rows(self, patches):
-        return type(self)(*(getattr(self, name)[:patches // 4 if name in ('merged', 'activated', 'output') else patches]
-                           for name in self.__dataclass_fields__))
+        def cut(name, value):
+            if name == 'reduction':
+                return None if value is None else value[:reduction_rows(patches)]
+            return value[:patches // 4 if name in ('merged', 'activated', 'output') else patches]
+        return type(self)(*(cut(name, getattr(self, name)) for name in self.__dataclass_fields__))
 
 
 def _projection(source, weight, output, *, session, workspace, name, retain_packed_weights=False,
@@ -227,6 +398,53 @@ class _Projection(nn.Module):
 
     def forward(self, source):
         return self.operation(source)
+
+
+@dataclass(frozen=True)
+class _ReductionOutput:
+    """One padded FP32 owner packet and the reduction the encoder's output projections share.
+
+    Every output projection of a graph writes the packet's leading patch rows before its own
+    reduction, so the packet is serial storage rather than per-layer state. Calls on the channel
+    run in graph order.
+    """
+
+    packet: torch.Tensor
+    rows: int
+    reduce: object
+
+    @classmethod
+    def prepare(cls, scratch, reduction_factory, *, name):
+        packet = scratch.reduction
+        if packet is None:
+            raise ValueError("reduction vision layouts require a padded FP32 packet in their scratch")
+        if packet.dtype != torch.float32 or not packet.is_contiguous() or packet.data_ptr() % 16:
+            raise ValueError("vision reduction packets require contiguous 16-byte-aligned FP32 storage")
+        return cls(packet, scratch.patches.shape[0],
+                   reduction_factory(packet, scratch.projected, name=name))
+
+
+class _ReductionProjection(nn.Module):
+    """A local FP32 projection partial reduced once to BF16 across ranks.
+
+    The projection writes rows [:rows] of the padded packet. The ring reduces the whole packet in
+    FP32 arithmetic and returns the packet's single BF16 rounding, so the output copy converts no
+    value again. The packet's zero padding rows are reduced but never read.
+    """
+
+    def __init__(self, weight, source, reduction, *, session, name):
+        super().__init__()
+        partial = reduction.packet[:reduction.rows]
+        if (partial.shape != (reduction.rows, reduction.packet.shape[1]) or partial.data_ptr() % 16
+                or not partial.is_contiguous()):
+            raise ValueError("reduced projection partials require a contiguous 16-byte-aligned prefix")
+        self.partial = partial
+        self.projection = UnquantizedProjection(source, weight, partial, session=session, name=name + '.gemm')
+        self.reduce = reduction.reduce
+
+    def forward(self, source):
+        self.projection(source)
+        return self.reduce()
 
 
 @dataclass(frozen=True)
@@ -347,7 +565,7 @@ class _RMSNorm(nn.Module):
 
 class _Attention(nn.Module):
     def __init__(self, weights, scratch, cu, positions, *, session, workspace, name,
-                 shard, gather_scratch, gather_factory):
+                 shard, gather_scratch, gather_factory, reduction=None):
         super().__init__()
         s = scratch
         self.scratch = scratch
@@ -358,7 +576,11 @@ class _Attention(nn.Module):
             self.qkv = _Projection(weights['wqkv.weight'], s.hidden, s.qkv,
                 session=session, workspace=workspace, name=name + '.qkv',
                 retain_packed_weights=shard.world_size > 1 and not isinstance(weights['wqkv.weight'], torch.Tensor))
-        if shard.world_size == 1:
+        if reduction is not None:
+            # The local output partial is reduced across ranks and stored as BF16.
+            self.output = _ReductionProjection(weights['wo.weight'], s.attended, reduction,
+                session=session, name=name + '.output')
+        elif shard.world_size == 1:
             self.output = _Projection(weights['wo.weight'], s.attended, s.projected,
                 session=session, workspace=workspace, name=name + '.output')
         else:
@@ -477,28 +699,45 @@ def resolve_reference_attention(session, requests, finalists, *, encoders, coord
 
 
 class PreparedVision:
-    """MoonViT with output-row projections and bounded, exact BF16 exchanges.
+    """MoonViT with the prepared layout's output projections, attention, and exchanges.
 
-    ``gather_factory(source, output, name=...)`` prepares a column all-gather
-    into caller-owned output. Every runtime must hold at least ``chunk_rows``
-    rows; serial projections reuse bounded input and local-output staging.
+    gather_factory(source, output, name=...) prepares a column all-gather into caller-owned
+    output; reduction_factory(packet, output, name=...) prepares one FP32 owner-packet reduction
+    into a BF16 matrix. Every runtime must hold at least chunk_rows rows; serial projections reuse
+    bounded input, local-output, and reduction-packet staging.
     """
 
     def __init__(self, weights, scratch, inputs, *, session, workspace, name, buffers=None,
-                 gather_factory=None, chunk_rows=1024):
+                 gather_factory=None, reduction_factory=None, chunk_rows=1024):
         self.scratch, self.inputs = scratch, inputs
         s, tensors = scratch, weights.tensors
+        layout = weights.layout
+        reduction = weights.reduction
+        gathered = not reduction and weights.shard.world_size > 1
         # Output projections remain present even on ranks with no local heads.
-        packed_partition = (weights.shard.world_size > 1
+        packed_partition = (gathered
                             and not isinstance(tensors.get('vision_tower.encoder.blocks.0.wo.weight'), torch.Tensor))
         first, last = head_range(weights.shard)
-        if (s.query.shape[1] != last - first or s.mlp_up.shape[1] != INTERMEDIATE // weights.shard.world_size):
+        heads = last - first
+        if reduction:
+            if reduction_factory is None:
+                raise ValueError("reduction vision layouts require a caller-owned FP32 reduction factory")
+            intermediate = (INTERMEDIATE if layout == "attention-reduction"
+                            else mlp_row_range(weights.shard)[1] - mlp_row_range(weights.shard)[0])
+        else:
+            intermediate = INTERMEDIATE // weights.shard.world_size
+        if s.query.shape[1] != heads or s.mlp_up.shape[1] != intermediate:
             raise ValueError("vision scratch does not match the checkpoint's head and intermediate partitions")
-        if weights.shard.world_size > 1 and gather_factory is None:
+        if gathered and gather_factory is None:
             raise ValueError("sharded vision requires a caller-owned prepared all-gather factory")
         if type(chunk_rows) is not int or not 0 < chunk_rows <= 1024:
             raise ValueError("vision projection chunks require one through 1024 rows")
-        self.compilation_variant = f'heads{last - first}-intermediate{s.mlp_up.shape[1]}'
+        if reduction:
+            self.compilation_variant = f'{layout}-heads{heads}-intermediate{intermediate}'
+            self.reduction = _ReductionOutput.prepare(s, reduction_factory, name=name + '.reduction')
+        else:
+            self.compilation_variant = f'heads{heads}-intermediate{s.mlp_up.shape[1]}'
+            self.reduction = None
         n, device = s.patches.shape[0], s.patches.device
         def zeros(shape, dtype=torch.int32):
             return (torch.zeros(shape, dtype=dtype, device=device) if buffers is None
@@ -509,8 +748,8 @@ class PreparedVision:
         self.merge_indices = zeros((n // 4, 4), torch.int64)
         self.cu = zeros((2,))
         self.num_patches, self.num_features = zeros((1,)), zeros((1,))
-        gather_scratch = (None if weights.shard.world_size == 1 else ProjectionGatherScratch.allocate(
-            min(n, chunk_rows), weights.shard, device, buffers=buffers))
+        gather_scratch = (ProjectionGatherScratch.allocate(min(n, chunk_rows), weights.shard, device,
+                                                           buffers=buffers) if gathered else None)
 
         def output_projection(weight, source, output, *, name):
             if gather_scratch is None:
@@ -539,14 +778,20 @@ class PreparedVision:
                                   session=session, name=f'{name}.{layer}.norm2')
             block.attn = _Attention(w, s, self.cu, self.rotary_positions,
                 session=session, workspace=workspace, name=f'{name}.{layer}', shard=weights.shard,
-                gather_scratch=gather_scratch, gather_factory=gather_factory)
+                gather_scratch=gather_scratch, gather_factory=gather_factory, reduction=self.reduction)
             block.mlp.fc1 = _Projection(w['mlp.fc0.weight'], s.hidden, s.mlp_up,
                 session=session, workspace=workspace, name=f'{name}.{layer}.up',
                 retain_packed_weights=packed_partition)
             # The activation is the only consumer of the up projection's output.
             block.mlp.act = _InplaceGELU()
-            block.mlp.fc2 = output_projection(w['mlp.fc1.weight'], s.mlp_up, s.mlp_down,
-                                              name=f'{name}.{layer}.down')
+            if reduction and layout == "reduction":
+                # The local fc0 row slice feeds the matching fc1 input columns; the reduced
+                # output is the MLP's contribution to the unchanged residual path.
+                block.mlp.fc2 = _ReductionProjection(w['mlp.fc1.weight'], s.mlp_up, self.reduction,
+                    session=session, name=f'{name}.{layer}.down')
+            else:
+                block.mlp.fc2 = output_projection(w['mlp.fc1.weight'], s.mlp_up, s.mlp_down,
+                                                  name=f'{name}.{layer}.down')
             block.eval()
             self.blocks.append(block)
         self.norm = _RMSNorm(tensors['vision_tower.encoder.final_layernorm.weight'], s.hidden, s.normalized,
@@ -560,9 +805,11 @@ class PreparedVision:
                                   session=session, name=name + '.post_norm')
         self.reference_attention_name = None
         self.attention_schedule_ready = True
-        if packed_partition:
+        if reference_attention_required(layout, packed_partition, heads):
+            # A local head partition inherits the unpartitioned schedule: BF16 tile-probability
+            # rounding depends on the attention reduction tile.
             if not isinstance(session, RecordedPreparationSession):
-                raise ValueError("sharded MXFP8 MoonViT requires recorded reference-attention preparation")
+                raise ValueError("sharded vision requires recorded reference-attention preparation")
             self.reference_attention_name = name + '.unpartitioned_attention'
             _declare_reference_attention(n, device, session=session, workspace=workspace,
                                          name=self.reference_attention_name)
@@ -574,7 +821,7 @@ class PreparedVision:
 
     def __call__(self):
         if not self.attention_schedule_ready:
-            raise RuntimeError('sharded MXFP8 vision requires resolve_reference_attention during session.tune')
+            raise RuntimeError('sharded vision requires resolve_reference_attention during session.tune')
         s = self.scratch
         positions = (self.position_weight[self.interpolation_indices].float()
                      * self.interpolation_weights[:, :, None]).sum(1).to(s.hidden.dtype)
