@@ -160,7 +160,8 @@ for ring_mode in (True, False):
 """)
 
 
-def test_bounded_pull_context_and_index_context_match_reference():
+@pytest.mark.parametrize("tile_tokens", [4, 16])
+def test_bounded_pull_context_and_index_context_match_reference(tile_tokens):
     _run_interpreted("""
 import torch
 from ignition.recipes.kimi3.dcp import _pull_context, _pull_index_context
@@ -218,4 +219,4 @@ for world, grid in ((9, 18), (9, 9), (3, 6), (3, 12)):
         written[scale_at] = True
     # Nothing beyond the keys and scales of the committed history is written.
     assert torch.all(dest[~written] == -5), f"world {world} grid {grid} wrote outside the history"
-""")
+""".replace("WARP_TOKENS=4", f"WARP_TOKENS={tile_tokens}"))

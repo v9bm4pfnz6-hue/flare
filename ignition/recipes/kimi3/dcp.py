@@ -85,8 +85,8 @@ class ContextShards:
 @triton.jit
 def _pull_context(Addresses, Table, Window, Slab, columns, WORLD: tl.constexpr, PAGE: tl.constexpr,
                   WARP_TOKENS: tl.constexpr, WORDS: tl.constexpr):
-    # Owner-partitioned 4-warp coalesced pull: each of the WARP_TOKENS=4 warps in a CTA pulls
-    # a distinct token of the same owner rank in 32-word (128B) cacheline bursts (90% lane utilization).
+    # Each CTA reads a tile from one owner. Expose the complete records to the compiler so
+    # independent peer reads can be outstanding together instead of issuing five load/store pairs.
     begin = tl.load(Window).to(tl.int64)
     end = tl.load(Window + 1).to(tl.int64)
     if begin >= end:
@@ -100,23 +100,20 @@ def _pull_context(Addresses, Table, Window, Slab, columns, WORLD: tl.constexpr, 
     rem = begin % WORLD
     delta = (owner - rem + WORLD) % WORLD
     first_token_for_owner = begin + delta
-    tid = tl.arange(0, WARP_TOKENS * 32)
-    warp_id = (tid // 32).to(tl.int64)
-    lane = (tid % 32).to(tl.int64)
+    token_id = tl.arange(0, WARP_TOKENS).to(tl.int64)
+    word = tl.arange(0, triton.next_power_of_2(WORDS)).to(tl.int64)
     base_k = worker * WARP_TOKENS
     step_k = workers_per_owner * WARP_TOKENS
     while first_token_for_owner + base_k * WORLD < end:
-        token = first_token_for_owner + (base_k + warp_id) * WORLD
+        token = first_token_for_owner + (base_k + token_id) * WORLD
         live = token < end
         local = token // WORLD
         page = tl.load(Table + tl.minimum(local // PAGE, columns - 1), mask=live, other=0).to(tl.int64)
         src_base = (page * PAGE + local % PAGE) * WORDS
         dst_base = (token - begin) * WORDS
-        for chunk in tl.static_range(0, 5):
-            col = chunk * 32 + lane
-            m = live & (col < WORDS)
-            val = tl.load(source + src_base + col, mask=m, other=0)
-            tl.store(Slab + dst_base + col, val, mask=m)
+        mask = live[:, None] & (word[None, :] < WORDS)
+        values = tl.load(source + src_base[:, None] + word[None, :], mask=mask, other=0)
+        tl.store(Slab + dst_base[:, None] + word[None, :], values, mask=mask)
         base_k += step_k
 
 
@@ -154,15 +151,15 @@ def pull_context(addresses, table, window, slab, shards):
     grid_ctas = min(max_ctas, max(shards.world, triton.cdiv(rows, _PULL_TOKENS)))
     grid_ctas = max(shards.world, (grid_ctas // shards.world) * shards.world)
     _launch(_pull_context, (grid_ctas,), (addresses, table, window, slab, table.shape[0]),
-            WORLD=shards.world, PAGE=PAGE_TOKENS, WARP_TOKENS=4, WORDS=RECORD_BYTES // 4,
+            WORLD=shards.world, PAGE=PAGE_TOKENS, WARP_TOKENS=_PULL_TOKENS, WORDS=RECORD_BYTES // 4,
             num_warps=4)
 
 
 @triton.jit
 def _pull_index_context(Addresses, Table, End, Destination, columns, max_records,
                         WORLD: tl.constexpr, PAGE: tl.constexpr, WARP_TOKENS: tl.constexpr):
-    # Owner-partitioned 1-warp-per-token coalesced index pull: each warp reads 32 int32 words (128B)
-    # + 1 scale word from a single peer GPU without cross-GPU BAR1 scatter inside a warp.
+    # Consecutive groups of 32 lanes read one key and its scale from the same peer. A CTA
+    # carries several keys per warp to overlap independent peer reads across records.
     end = tl.load(End).to(tl.int64)
     limit = tl.minimum(end, max_records.to(tl.int64))
     if limit <= 0:
@@ -204,7 +201,7 @@ def pull_index_context(addresses, table, end, destination, shards):
     grid_ctas = max(shards.world, (grid_ctas // shards.world) * shards.world)
     _launch(_pull_index_context, (grid_ctas,),
             (addresses, table, end, destination.view(torch.int32), table.numel(), records),
-            WORLD=shards.world, PAGE=PAGE_TOKENS, WARP_TOKENS=4, num_warps=4)
+            WORLD=shards.world, PAGE=PAGE_TOKENS, WARP_TOKENS=_PULL_TOKENS, num_warps=4)
 
 
 @triton.jit
