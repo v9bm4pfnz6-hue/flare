@@ -145,7 +145,11 @@ class DecoderStorage:
             return None
         if name not in self.stage_allocators:
             self.stage_allocators[name] = self.allocator.fork()
-        return self.stage_allocators[name]
+        cursor = self.stage_allocators[name]
+        # Later graph variants add live metadata after the previous stage extents.
+        # Growing a cached stage must start beyond those newer persistent values.
+        cursor.join(self.allocator)
+        return cursor
 
 
 @dataclass(frozen=True)
