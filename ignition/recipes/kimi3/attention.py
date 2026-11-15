@@ -230,10 +230,10 @@ class PreparedMLA:
             self.rotary.apply(self.query, m.positions)
             self.rotary.apply(self.latent, m.positions)
         self.absorb(self.query[:, :, :128].transpose(0, 1))
-        self.absorbed[:, :, 512:].copy_(self.query[:, :, 128:])
         if not self.shared_slots:
             self.slots.copy_(shards.token_slots(m.positions, m.token_page_table))
-        write_records(self.latent, self.slots, self.cache.view(-1, RECORD_BYTES))
+        write_records(self.latent, self.slots, self.cache.view(-1, RECORD_BYTES),
+                      rope_src=self.query[:, :, 128:], rope_dst=self.absorbed[:, :, 512:])
         if self.sparse is not None:
             self.sparse()
         elif shards.world == 1:

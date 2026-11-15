@@ -336,7 +336,7 @@ class SpeculativePreparation:
 
     def __init__(self, weights, pool, requests, inputs, scratch, *, completion, frame, sequence, session, workspace,
                  collectives, decoder_buffers, draft_tokens, context_runtime, page_tokens, markov_runtime,
-                 draft_temperature=1.):
+                 draft_temperature=1., result_runtime=None):
         from ignition.components.kda_speculation import KDARecords
         from .decoder import PreparedDecoder
 
@@ -349,6 +349,7 @@ class SpeculativePreparation:
         self.collectives = dict(runtime=collectives["runtime"], vocabulary_runtime=collectives["vocabulary_runtime"],
                                 coordinator=coordinator)
         self.markov_runtime = markov_runtime
+        self.result_runtime = result_runtime
         self.draft_temperature = draft_temperature
         kda_layers = {i: w["attention"] for i, w in enumerate(weights.layers) if weights.config.layers[i] == "kda"}
         heads = padded_width(weights.config.text["linear_attn_config"]["num_heads"], weights.shard.world_size)

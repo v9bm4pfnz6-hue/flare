@@ -68,6 +68,43 @@ def _fake_all_reduce(source, output, handle):
     pass
 
 
+@torch.library.custom_op("flare::pcie_all_reduce_add", mutates_args=("output",))
+def _all_reduce_add(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor, handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner._run_add(source, addend, output)
+
+
+@_all_reduce_add.register_fake
+def _fake_all_reduce_add(source, addend, output, handle):
+    pass
+
+
+@dataclass(frozen=True)
+class _OneshotAddQuery:
+    dtype: str
+    world_size: int
+    rank: int
+    stage_input: bool
+    eager_threads: int
+
+
+@dataclass(frozen=True)
+class _OneshotAddState:
+    table: dict
+
+
+_ONESHOT_ADD_CONTRACT = None
+
+
+def _oneshot_add_contract():
+    global _ONESHOT_ADD_CONTRACT
+    if _ONESHOT_ADD_CONTRACT is None:
+        from .native_operator import native_contract
+        _ONESHOT_ADD_CONTRACT = native_contract(
+            component_id="flare.oneshot_add", query_type=_OneshotAddQuery, tactics=lambda q: (0,))
+    return _ONESHOT_ADD_CONTRACT
+
+
 class PreparedAllReduce:
     """One fixed-shape reduction through an established b12x PCIe runtime.
 
@@ -77,13 +114,15 @@ class PreparedAllReduce:
     runtime until every rank has drained native replay.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name, bf16_values=False):
+    def __init__(self, source, output, *, runtime, session, coordinator, name, bf16_values=False, support_addend=False):
         """`bf16_values` declares that an FP32 source holds BF16-representable values; a copy-engine channel
         whose first reduce hop carries BF16 accepts only such reductions."""
         import torch.distributed as dist
         from b12x.comm import pcie
 
         self.runtime, self.output = runtime, output
+        self._add_runner = None
+        self.supports_addend = False
         startup_joint = False
         # Traced forwards test this flag, never the runtime: compile workers see a runtime that
         # owns RDMA or IPC resources only as a placeholder.
@@ -173,6 +212,38 @@ class PreparedAllReduce:
                     plan_options["joint_cluster_size"] = cluster_size
             self.plan = runtime.plan(source, out=output, **plan_options)
             group = runtime.exchange_group
+            add_plan = None
+            if (support_addend and not startup_joint
+                    and source.dtype in (torch.bfloat16, torch.float16)
+                    and getattr(self.plan.query, "surface", "") in ("OneshotAllReduce.all_reduce", "PCIeAllReduce.all_reduce")):
+                from b12x._lib.compile_plan import attach_programs, load_programs
+                from b12x._lib.compile_pool import CompileJob
+                from .native_operator import native_plan
+
+                contract = _oneshot_add_contract()
+                add_q = _OneshotAddQuery(
+                    dtype=str(self.plan.query.call["dtype"]),
+                    world_size=int(runtime.world_size),
+                    rank=int(runtime.rank),
+                    stage_input=bool(self.plan.query.call["stage_input"]),
+                    eager_threads=int(self.plan.query.call["eager_threads"]),
+                )
+                payload = contract.encode_query(add_q)
+
+                def _materialize_add(_tactic):
+                    from b12x.comm.pcie._oneshot_epilogue_cute import compile_oneshot_add_variants
+                    table = compile_oneshot_add_variants(payload, source.device.index)
+                    load_programs(table)
+                    return attach_programs(_OneshotAddState(table), *table.values())
+
+                add_plan = native_plan(
+                    contract=contract, query=add_q, device=source.device, scratch_bytes=lambda _: 0,
+                    compile_jobs=lambda _, __: (CompileJob.create(
+                        "b12x.comm.pcie._oneshot_epilogue_cute:compile_oneshot_add_variants",
+                        payload, CompileJob.DEVICE_ORDINAL),),
+                    materialize=_materialize_add,
+                )
+                self.supports_addend = True
 
             def prepare(state):
                 if state.query.surface == "PCIeTwoShotBF16.all_reduce":
@@ -180,23 +251,84 @@ class PreparedAllReduce:
 
                     return prepared_call(state, payload=source, out=output)
                 state.bind_input(source)
+                call = state.query.call
+                if self.supports_addend and call.get("transport") not in ("joint_latency", "joint_bandwidth"):
+                    def _run_add(inp, addend, out):
+                        state._check_input(inp)
+                        if (addend.shape != inp.shape or addend.dtype != inp.dtype
+                                or addend.device != inp.device or not addend.is_contiguous()
+                                or addend.data_ptr() % 16):
+                            raise ValueError("oneshot addend must match input shape, dtype, and 16-byte alignment")
+                        ch = state.runtime
+                        st = ch._ext._state(ch._ptr)
+                        from b12x.comm.pcie.pcie_oneshot import _enable_device_slot_selection, _is_current_stream_capturing
+                        capturing = _is_current_stream_capturing(inp.device)
+                        _enable_device_slot_selection(st, capturing=capturing)
+                        dev_sel = bool(st.device_slot_selection)
+                        bias = int(st.slot_bias) & 1 if dev_sel else 0
+                        tr = call["transport"] if dev_sel else call["eager_transport"]
+                        th = call["threads"] if dev_sel else call["eager_threads"]
+                        launcher = self._add_table[(tr, th, dev_sel, bias)]
+                        plan_obj = st.plain_graph_plans.get(ch._ext._plain_graph_plan_key(inp))
+                        if plan_obj is None:
+                            raise RuntimeError("oneshot graph resources were not bound during preparation")
+                        table_addr, _ = ch._ext._select_table(st, inp.data_ptr())
+                        with torch.cuda.device(inp.device):
+                            launcher(
+                                table_addr,
+                                st.signal_table_address,
+                                inp.data_ptr(),
+                                addend.data_ptr(),
+                                out.data_ptr(),
+                                call["size_packs"],
+                                (call["payload_ready_region_packs"]
+                                 if call["transport"] in ("remote_push_full", "remote_push_rsag", "remote_push_rsag_side")
+                                 else call["remote_push_region_packs"]),
+                                int(st.eager_buffer_bytes or 0) // 16,
+                                *plan_obj.remote_push_slot_ptrs,
+                                call["blocks"] if dev_sel else call["eager_blocks"],
+                            )
+                    self._add_runner = _run_add
                 return PreparedCall(run=lambda: state.run_plain(source, output),
                                     output=output, owners=(runtime, source, output))
 
         ranks = tuple(dist.get_process_group_ranks(group))
-        request = self.plan.request(name=name, prepare_call=prepare,
-            collective=CollectiveRequirement(key=name, ranks=ranks))
-        declare(session, (request,), coordinator=coordinator)
+        requests = []
+        if not self.single and not _roce(runtime) and not isinstance(runtime, (pcie.DmaAllReduce, pcie.PCIeTwoShotBF16)) and runtime.algorithm == "oneshot" and add_plan is not None:
+            requests.append(add_plan.request(
+                name=name + ".add_epilogue",
+                prepare_call=lambda st: (setattr(self, "_add_table", st.table), PreparedCall(run=lambda: None))[1],
+                collective=CollectiveRequirement(key=name + ".add_epilogue", ranks=ranks)))
+        requests.append(self.plan.request(name=name, prepare_call=prepare,
+            collective=CollectiveRequirement(key=name, ranks=ranks)))
+        declare(session, tuple(requests), coordinator=coordinator)
         if startup_joint:
             from ignition.preparation.startup_tuning import register_collective
             register_collective(self, session)
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
 
-    def __call__(self, source):
-        if self.single:
-            self.output.copy_(source)
+    def _run_add(self, source, addend, output):
+        if self._add_runner is not None:
+            self._add_runner(source, addend, output)
+        else:
+            source.add_(addend)
+            self.runtime.all_reduce(source, out=output, plan=self.plan)
+
+    def __call__(self, source, addend=None):
+        if addend is None:
+            if self.single:
+                self.output.copy_(source)
+                return self.output
+            _all_reduce(source, self.output, self.handle)
             return self.output
+        if self.single:
+            torch.add(source, addend, out=self.output)
+            return self.output
+        if self.supports_addend:
+            _all_reduce_add(source, addend, self.output, self.handle)
+            return self.output
+        source.add_(addend)
         _all_reduce(source, self.output, self.handle)
         return self.output
 
@@ -290,7 +422,7 @@ class PreparedChunkedAllReduce:
     for decode can also reduce prefill activations; the chunks run in order on one stream.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name):
+    def __init__(self, source, output, *, runtime, session, coordinator, name, support_addend=False):
         rows = source.shape[0]
         step = rows
         if runtime is not None and _roce(runtime):
@@ -315,13 +447,19 @@ class PreparedChunkedAllReduce:
                 step = (step + 1) // 2
         self.bounds = [(start, min(start + step, rows)) for start in range(0, rows, step)]
         self.parts = [PreparedAllReduce(source[begin:end], output[begin:end], runtime=runtime, session=session,
-                                        coordinator=coordinator, name=name if len(self.bounds) == 1 else f"{name}.{index}")
+                                        coordinator=coordinator, name=name if len(self.bounds) == 1 else f"{name}.{index}",
+                                        support_addend=support_addend)
                       for index, (begin, end) in enumerate(self.bounds)]
+        self.supports_addend = all(part.supports_addend or part.single for part in self.parts)
         self.output = output
 
-    def __call__(self, source):
+    def __call__(self, source, addend=None):
+        if addend is None:
+            for (begin, end), part in zip(self.bounds, self.parts, strict=True):
+                part(source[begin:end])
+            return self.output
         for (begin, end), part in zip(self.bounds, self.parts, strict=True):
-            part(source[begin:end])
+            part(source[begin:end], addend=addend[begin:end])
         return self.output
 
 

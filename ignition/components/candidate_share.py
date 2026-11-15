@@ -21,34 +21,65 @@ from .native_operator import native_contract, native_plan
 @triton.jit
 def _select_share(TopValues, Keys, Indices, Scores, Rank, Output, row_stride,
                   K: tl.constexpr, WORLD: tl.constexpr, BLOCK: tl.constexpr):
-    # One program per row. Keys holds the score of every candidate slot of every rank, -inf for a
-    # slot without a candidate; TopValues the K greatest keys of the row. With at most K
-    # candidates in all, every candidate of this rank is selected and TopValues is not used.
-    # Otherwise the cut-off is the least of the K greatest keys, and a candidate of this rank is
-    # selected when its score beats the cut-off, or equals it while the K places are not yet
-    # filled by greater scores, by equal scores of earlier ranks and by equal scores in earlier
-    # slots of this rank.
     row = tl.program_id(0)
     col = tl.arange(0, BLOCK)
     mask = col < K
     rank = tl.load(Rank).to(tl.int32)
-    top = tl.load(TopValues + row*K + col, mask=mask, other=float('inf'))
+    top = tl.load(TopValues + row*K + col, mask=mask, other=float("inf"))
     cutoff = tl.min(top, 0)
     total = 0
     greater = 0
     earlier = 0
     for peer in tl.static_range(WORLD):
-        value = tl.load(Keys + (row*WORLD + peer)*K + col, mask=mask, other=-float('inf'))
-        total += tl.sum((value > -float('inf')).to(tl.int32), 0)
+        value = tl.load(Keys + (row*WORLD + peer)*K + col, mask=mask, other=-float("inf"))
+        total += tl.sum((value > -float("inf")).to(tl.int32), 0)
         greater += tl.sum((value > cutoff).to(tl.int32), 0)
         earlier += tl.sum((value == cutoff).to(tl.int32), 0) * (rank > peer).to(tl.int32)
     index = tl.load(Indices + row*row_stride + col, mask=mask, other=-1)
-    score = tl.load(Scores + row*row_stride + col, mask=mask, other=-float('inf'))
-    valid = mask & (index >= 0) & (score > -float('inf'))
+    score = tl.load(Scores + row*row_stride + col, mask=mask, other=-float("inf"))
+    valid = mask & (index >= 0) & (score > -float("inf"))
     equal = valid & (score == cutoff)
     places = K - greater - earlier
     chosen = valid & ((total <= K) | (score > cutoff) | (equal & (tl.cumsum(equal.to(tl.int32), 0) <= places)))
     tl.store(Output + row*K + col, tl.where(chosen, index*WORLD + rank, -1), mask=mask)
+
+
+@triton.jit
+def _select_share_and_records(TopValues, Keys, Indices, Scores, Rank, Positions, Pages, Output, Counts,
+                              row_stride, position_stride, page_row_stride, page_col_stride,
+                              K: tl.constexpr, COLUMNS: tl.constexpr, WORLD: tl.constexpr,
+                              PAGE: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.arange(0, BLOCK)
+    mask = col < K
+    rank = tl.load(Rank).to(tl.int32)
+    top = tl.load(TopValues + row*K + col, mask=mask, other=float("inf"))
+    cutoff = tl.min(top, 0)
+    total = 0
+    greater = 0
+    earlier = 0
+    for peer in tl.static_range(WORLD):
+        value = tl.load(Keys + (row*WORLD + peer)*K + col, mask=mask, other=-float("inf"))
+        total += tl.sum((value > -float("inf")).to(tl.int32), 0)
+        greater += tl.sum((value > cutoff).to(tl.int32), 0)
+        earlier += tl.sum((value == cutoff).to(tl.int32), 0) * (rank > peer).to(tl.int32)
+    index = tl.load(Indices + row*row_stride + col, mask=mask, other=-1)
+    score = tl.load(Scores + row*row_stride + col, mask=mask, other=-float("inf"))
+    valid = mask & (index >= 0) & (score > -float("inf"))
+    equal = valid & (score == cutoff)
+    places = K - greater - earlier
+    chosen = valid & ((total <= K) | (score > cutoff) | (equal & (tl.cumsum(equal.to(tl.int32), 0) <= places)))
+    position = tl.load(Positions + row*position_stride)
+    logical = index.to(tl.int64) * WORLD + rank.to(tl.int64)
+    live = chosen & (logical >= 0) & (logical <= position)
+    count = tl.sum(live.to(tl.int32), 0)
+    local = tl.sort(tl.where(live, index, 2147483647), descending=False).to(tl.int64)
+    page_col = tl.minimum(local // PAGE, COLUMNS - 1)
+    page = tl.load(Pages + row*page_row_stride + page_col*page_col_stride,
+                   mask=mask & (col < count), other=-1).to(tl.int64)
+    physical = tl.where((col < count) & (page >= 0), page * PAGE + local % PAGE, -1)
+    tl.store(Output + row*K + col, physical.to(tl.int32), mask=mask)
+    tl.store(Counts + row, count)
 
 
 @dataclass(frozen=True)
@@ -63,7 +94,6 @@ class Query:
 
     @property
     def scratch_bytes(self):
-        # The order and the values of the K greatest keys of every row.
         return 2*self.rows*self.topk*4
 
 
@@ -109,6 +139,16 @@ class State:
         p["select"][(q.rows, 1, 1)](top_values, gathered, indices, scores, rank, output, indices.stride(0),
                                     q.topk, q.world, triton.next_power_of_2(q.topk))
 
+    def run_records(self, gathered, lengths, indices, scores, rank, positions, pages, page_size, output, counts, scratch):
+        q, p = self.query, self.programs
+        order, top_values = _buffers(scratch, q)
+        run_row_topk(row_logits=gathered, lengths=lengths, topk=q.topk, output_values=top_values,
+                     output_indices=order, write_values=True, launcher=p["topk"])
+        torch.library.wrap_triton(_select_share_and_records)[(q.rows,)](
+            top_values, gathered, indices, scores, rank, positions, pages, output, counts,
+            indices.stride(0), positions.stride(0), pages.stride(0), pages.stride(1),
+            q.topk, pages.shape[1], q.world, page_size, triton.next_power_of_2(q.topk), num_warps=8)
+
 
 @torch.library.custom_op("flare::select_candidate_share", mutates_args=("output", "scratch"))
 def _execute(gathered: torch.Tensor, lengths: torch.Tensor, indices: torch.Tensor, scores: torch.Tensor,
@@ -123,22 +163,22 @@ def _fake(gathered, lengths, indices, scores, rank, output, scratch, handle):
     pass
 
 
+@torch.library.custom_op("flare::select_candidate_share_records", mutates_args=("output", "counts", "scratch"))
+def _execute_records(gathered: torch.Tensor, lengths: torch.Tensor, indices: torch.Tensor, scores: torch.Tensor,
+                     rank: torch.Tensor, positions: torch.Tensor, pages: torch.Tensor, page_size: int,
+                     output: torch.Tensor, counts: torch.Tensor, scratch: torch.Tensor, handle: int) -> None:
+    plan = plan_from_handle(handle)
+    require_prepared(plan, plan.component_id, gathered.device).run_records(
+        gathered, lengths, indices, scores, rank, positions, pages, page_size, output, counts, scratch)
+
+
+@_execute_records.register_fake
+def _fake_records(gathered, lengths, indices, scores, rank, positions, pages, page_size, output, counts, scratch, handle):
+    pass
+
+
 class PreparedCandidateShare:
-    """This rank's candidates among the top-k of every rank's candidates.
-
-    `gathered` is [rows, world * topk] FP32: the score of every candidate slot of every rank in
-    rank order, -inf for a slot without a candidate. `indices` and `scores` are this rank's own
-    slots and `rank` its one-element int64 rank. A slot holds a candidate when its index is not
-    negative and its score is greater than -inf. Each output row holds `index * world + rank`
-    for every candidate of this rank that belongs to the top-k of all candidates and -1 in every
-    other slot.
-
-    For finite scores the selected set is the one PreparedCandidateMerge selects from the same
-    candidates gathered as score/ID pairs, restricted to this rank: scores above the cut-off, then
-    equal scores in gathered order, which gives earlier ranks and earlier slots the remaining
-    places. Every rank reads the same scores, so the shares of the ranks are disjoint and their
-    union is that selection. Scores must not be NaN.
-    """
+    """This rank's candidates among the top-k of every rank's candidates."""
 
     def __init__(self, gathered, indices, scores, rank, output, *, world, session, workspace, name):
         if (indices.ndim != 2 or indices.dtype != torch.int32 or scores.shape != indices.shape
@@ -152,8 +192,6 @@ class PreparedCandidateShare:
                              "positions and FP32 scores, its int64 rank and an int32 output of the same slots")
         self.gathered, self.indices, self.scores, self.rank, self.output = gathered, indices, scores, rank, output
         q = Query(indices.shape[0], world, indices.shape[1])
-        # The row top-k reads every gathered slot. This constant belongs to the operator: storage
-        # shared with other operators would not keep it.
         self.lengths = lengths = torch.full((q.rows,), q.width, dtype=torch.int32, device=gathered.device)
         payload = CONTRACT.encode_query(q)
 
@@ -189,6 +227,11 @@ class PreparedCandidateShare:
 
     def _bind(self, workspace):
         self.scratch = planned_scratch(self.plan.scratch_specs(), workspace)
+
+    def map_records(self, positions, pages, *, page_size: int, output: torch.Tensor, counts: torch.Tensor):
+        _execute_records(self.gathered, self.lengths, self.indices, self.scores, self.rank,
+                         positions, pages, int(page_size), output, counts, self.scratch, self.plan.handle)
+        return output, counts
 
     def __call__(self):
         _execute(self.gathered, self.lengths, self.indices, self.scores, self.rank, self.output, self.scratch,

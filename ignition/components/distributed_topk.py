@@ -114,6 +114,14 @@ class PreparedScoreExchangeTopK:
         _pack_local_keys(self.indices, self.scores, self.keys)
         self.collective(self.keys)
 
+    @property
+    def supports_fused_records(self) -> bool:
+        return True
+
+    def merge_records(self, positions, pages, *, page_size: int, output: torch.Tensor, counts: torch.Tensor):
+        return self.share.map_records(
+            positions, pages, page_size=page_size, output=output, counts=counts)
+
     def merge_result(self):
         self.share()
         return self.output

@@ -131,6 +131,28 @@ def _write_records(Latent, Indices, Table, latent_stride, page_stride, WIDTH: tl
         tl.store(record + column, values.to(Table.dtype.element_ty), mask=column < WIDTH)
 
 
+@triton.jit
+def _write_records_and_rope(Latent, Indices, Table, RopeSrc, RopeDst,
+                            latent_stride, page_stride, src_row_stride, src_head_stride,
+                            dst_row_stride, dst_head_stride,
+                            WIDTH: tl.constexpr, RECORDS: tl.constexpr, BLOCK: tl.constexpr,
+                            ROPE_ELEMS: tl.constexpr, ROPE_DIM: tl.constexpr, ROPE_BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    index = tl.load(Indices + row).to(tl.int64)
+    if index >= 0:
+        column = tl.arange(0, BLOCK)
+        values = tl.load(Latent + row * latent_stride + column, mask=column < WIDTH, other=0.).to(tl.float32)
+        values = tl.minimum(tl.maximum(values, -448.), 448.)
+        record = Table + index // RECORDS * page_stride + index % RECORDS * WIDTH
+        tl.store(record + column, values.to(Table.dtype.element_ty), mask=column < WIDTH)
+    r_col = tl.arange(0, ROPE_BLOCK)
+    r_mask = r_col < ROPE_ELEMS
+    h = r_col // ROPE_DIM
+    d = r_col % ROPE_DIM
+    r_val = tl.load(RopeSrc + row * src_row_stride + h * src_head_stride + d, mask=r_mask, other=0.)
+    tl.store(RopeDst + row * dst_row_stride + h * dst_head_stride + d, r_val, mask=r_mask)
+
+
 def _launch(kernel, grid, args, **meta):
     from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
@@ -236,13 +258,27 @@ def compute_token_slots(positions, table, shards, out):
     return out
 
 
-def write_records(latent, indices, table):
+def write_records(latent, indices, table, *, rope_src=None, rope_dst=None):
     """Write each token's BF16 record [tokens, 576], saturated to E4M3 as vLLM's FP8 cache stores it, at its
     slot of `table`: a row of [rows, 576], or page * records + record of [pages, records, 576] with any page
     stride, such as rings in continuation rows; negative indices skip their tokens."""
     pages = table if table.ndim == 3 else table[:, None]
     if pages.shape[2] != RECORD_BYTES or pages.stride(2) != 1 or pages.shape[1] > 1 and pages.stride(1) != RECORD_BYTES:
         raise ValueError("record tables hold contiguous 576-byte records")
+    if rope_src is not None and rope_dst is not None:
+        heads, rope_dim = rope_src.shape[1], rope_src.shape[2]
+        rope_elems = heads * rope_dim
+        if rope_elems <= 2048 and rope_src.stride(2) == 1 and rope_dst.stride(2) == 1:
+            _launch(_write_records_and_rope, (latent.shape[0],),
+                    (latent, indices, pages, rope_src, rope_dst,
+                     latent.stride(0), pages.stride(0),
+                     rope_src.stride(0), rope_src.stride(1),
+                     rope_dst.stride(0), rope_dst.stride(1)),
+                    WIDTH=RECORD_BYTES, RECORDS=pages.shape[1], BLOCK=triton.next_power_of_2(RECORD_BYTES),
+                    ROPE_ELEMS=rope_elems, ROPE_DIM=rope_dim,
+                    ROPE_BLOCK=max(64, triton.next_power_of_2(rope_elems)), num_warps=4)
+            return
+        rope_dst.copy_(rope_src)
     _launch(_write_records, (latent.shape[0],), (latent, indices, pages, latent.stride(0), pages.stride(0)),
             WIDTH=RECORD_BYTES, RECORDS=pages.shape[1], BLOCK=triton.next_power_of_2(RECORD_BYTES), num_warps=4)
 

@@ -26,10 +26,12 @@ from .projections import prepare_projection
 from .residual import ADD, REPLACE, ResidualStream
 from .routing import (
     MAX_ROWS as ROUTE_ROWS,
+    PreparedDecodeExpertReduceNorm,
     PreparedExpertReduceNorm,
     PreparedLatentShardGather,
     PreparedRingColumnGather,
     PreparedRouteGather,
+    can_fuse_decode_expert_reduce_norm,
 )
 
 
@@ -291,6 +293,10 @@ class PreparedLatentMoE:
                 eps=self.eps, dma_runtime=runtime, stats_runtime=stats_runtime, session=session,
                 coordinator=coordinator, name=name, buffers=buffers, allocator=allocator)
             self.expert_reduce = None
+        elif not copy_engine and can_fuse_decode_expert_reduce_norm(runtime, tokens, latent, local_latent):
+            self.expert_reduce_norm = PreparedDecodeExpertReduceNorm(self.expert_output, self.latent_norm,
+                self.up_input, eps=self.eps, runtime=runtime, session=session, coordinator=coordinator, name=name)
+            self.expert_reduce = None
         else:
             self.expert_reduce = reduction(self.expert_output, self.latent_sum, runtime=runtime,
                 coordinator=coordinator, session=session, name=name + ".expert_reduce", **reduction_args)
@@ -377,7 +383,7 @@ class PreparedLatentMoE:
         self.output.add_(shared_out)
         return self.output
 
-    def __call__(self, source):
+    def __call__(self, source, *, defer_shared_add: bool = False):
         two_stage = self.shared.concurrent and self.prefill_route_gather is not None
         if self.shared.concurrent and not two_stage:
             self.shared.start(source)
@@ -419,6 +425,8 @@ class PreparedLatentMoE:
             rms_norm_columns(self.latent_sum, self.latent_norm, self.up_input, self.eps, begin=self.latent_begin)
         self.up(self.up_input)
         shared = self.shared.finish(source, self.output) if self.shared.concurrent else self.shared(source)
+        if defer_shared_add:
+            return self.output, shared
         self.output.add_(shared)
         return self.output
 
@@ -690,7 +698,8 @@ class PreparedDecoder:
             # The sum buffer is consumed before the next attention or MLP reduction.
             total = self.buffers["total"][:source.shape[0]]
             reduction = copy_engine_reduction if copy_engine else PreparedChunkedAllReduce
-            reduction_args = (dict(workspace=accumulation_buffers, staging=reduction_staging) if copy_engine else {})
+            reduction_args = (dict(workspace=accumulation_buffers, staging=reduction_staging)
+                              if copy_engine else dict(support_addend=("mlp" not in w)))
             reduce = reduction(source, total, runtime=runtime, coordinator=coordinator,
                                session=session, name=prefix + ".reduce", **reduction_args)
             self.layers.append((w, attention, mlp, reduce))
@@ -765,7 +774,11 @@ class PreparedDecoder:
             hidden = self.residual.mix(attended, REPLACE if boundary else ADD, sources=committed + boundary, write=-1,
                 score=w["mlp_res_score"], norm=w["post_attention_layernorm"], eps=eps, output_eps=eps,
                 output=self.mlp_input)
-            delta, mode = reduce(mlp(hidden)), ADD
+            if isinstance(mlp, PreparedLatentMoE) and getattr(reduce, "supports_addend", False):
+                routed_out, shared_out = mlp(hidden, defer_shared_add=True)
+                delta, mode = reduce(routed_out, addend=shared_out), ADD
+            else:
+                delta, mode = reduce(mlp(hidden)), ADD
             if (index in self.auxiliary_layers
                     and self.weights.config.draft.auxiliary_source == "residual_output"):
                 column = self.auxiliary_layers.index(index) * self.residual.prefix.shape[1]

@@ -26,6 +26,7 @@ class PreparedGeneration:
         workspace,
         context_factory=None,
         buffers=None,
+        result_runtime=None,
     ):
         self.decoder, self.batch = decoder, batch
         self.validation = PreparedAllReduce(
@@ -51,8 +52,9 @@ class PreparedGeneration:
             device=decoder.scratch.logits.device, workspace=buffers)
         self.completion = PreparedSampling(decoder.scratch.logits, *args, sample_enabled=b.sample_enabled[:rows], workspace=sampling_workspace)
         self.completion.prepare()
-        self.completion.prepare_broadcast(runtime=decoder.head.gather.runtime, session=session,
-            coordinator=coordinator, name=name + ".sampling", buffers=buffers)
+        self.completion.prepare_broadcast(
+            runtime=decoder.head.gather.runtime if result_runtime is None else result_runtime,
+            session=session, coordinator=coordinator, name=name + ".sampling", buffers=buffers)
         self.compilation_variant = "sample"
         self.context = None
         if decoder.weights.draft is not None:

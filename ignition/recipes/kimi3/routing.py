@@ -17,6 +17,7 @@ peer), that exchange also selects the experts for up to eight rows and clips the
 of a world that does not divide the widths, and it is used in place of both forms above.
 """
 
+from dataclasses import dataclass
 import itertools
 import weakref
 
@@ -277,6 +278,170 @@ class PreparedRingColumnGather:
         _copy_slot_blocks(self.output, slots, self.local_cols, self.ring.first_rank)
         self.ring.release()
         return self.output
+
+
+_DECODE_ERN_HANDLES = itertools.count() if "itertools" in globals() else None
+
+
+@torch.library.custom_op("flare::kimi3_decode_expert_reduce_norm", mutates_args=("output",))
+def _decode_expert_reduce_norm(expert_output: torch.Tensor, weight: torch.Tensor, output: torch.Tensor, handle: int) -> None:
+    _DECODE_ERN_OWNERS[handle]._run(expert_output, weight, output)
+
+
+@_decode_expert_reduce_norm.register_fake
+def _fake_decode_expert_reduce_norm(expert_output, weight, output, handle):
+    pass
+
+
+_DECODE_ERN_OWNERS: dict[int, object] = {}
+_DECODE_ERN_NEXT = 0
+
+
+@dataclass(frozen=True)
+class _DecodeExpertReduceNormQuery:
+    world_size: int
+    rank: int
+    full_packs: int
+    local_packs: int
+    threads: int
+
+
+@dataclass(frozen=True)
+class _DecodeExpertReduceNormState:
+    table: dict
+
+
+_DECODE_ERN_CONTRACT = None
+
+
+def _decode_ern_contract():
+    global _DECODE_ERN_CONTRACT
+    if _DECODE_ERN_CONTRACT is None:
+        from ignition.components.native_operator import native_contract
+        _DECODE_ERN_CONTRACT = native_contract(
+            component_id="flare.kimi3.decode_expert_reduce_norm",
+            query_type=_DecodeExpertReduceNormQuery,
+            tactics=lambda q: (0,),
+        )
+    return _DECODE_ERN_CONTRACT
+
+
+def can_fuse_decode_expert_reduce_norm(runtime, tokens: int, full_width: int, local_width: int) -> bool:
+    if (runtime is None or getattr(runtime, "algorithm", None) != "oneshot"
+            or not getattr(runtime, "single_channel", False)
+            or getattr(runtime, "world_size", 0) not in (2, 3, 4, 6, 8, 9, 10)
+            or not 1 <= tokens <= 32
+            or full_width % 8 != 0 or local_width % 8 != 0
+            or full_width // 8 > 512):
+        return False
+    ch = runtime.for_stream()
+    if not getattr(ch, "_sentinel_supported", False):
+        return False
+    st = ch._ext._state(ch._ptr)
+    from b12x.comm.pcie._oneshot_epilogue_cute import _EXPERT_RN_TAIL_PACKS
+    cap_packs = int(st.eager_buffer_bytes or 0) // 16
+    return (st.eager_tables is not None
+            and st.plain_payload_ready_region_packs > 0
+            and cap_packs >= _EXPERT_RN_TAIL_PACKS)
+
+
+class PreparedDecodeExpertReduceNorm:
+    """Single-launch decode column-owner BF16 reduce-scatter + 4-byte sq-sum exchange + RMSNorm."""
+
+    def __init__(self, expert_output, weight, up_input, *, eps, runtime, session, coordinator, name):
+        global _DECODE_ERN_NEXT
+        import torch.distributed as dist
+        from b12x._lib.compile_plan import attach_programs, load_programs
+        from b12x._lib.compile_pool import CompileJob
+        from b12x.preparation import CollectiveRequirement, PreparedCall
+        from ignition.components.native_operator import native_plan
+        from ignition.preparation.tuning import declare
+
+        rows, full_width = expert_output.shape
+        _, local_width = up_input.shape
+        if (expert_output.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16
+                or up_input.dtype != torch.bfloat16
+                or not expert_output.is_contiguous() or not weight.is_contiguous() or not up_input.is_contiguous()
+                or weight.shape != (local_width,) or up_input.shape[0] != rows
+                or expert_output.data_ptr() % 16 or weight.data_ptr() % 16 or up_input.data_ptr() % 16):
+            raise ValueError("decode expert reduce-norm requires 16-byte aligned contiguous BF16 operands")
+        self.runtime = runtime
+        self.channel = runtime.for_stream()
+        self.weight = weight
+        self.up_input = up_input
+        self.eps = float(eps)
+        self.rows = int(rows)
+        contract = _decode_ern_contract()
+        q = _DecodeExpertReduceNormQuery(
+            world_size=int(runtime.world_size),
+            rank=int(runtime.rank),
+            full_packs=full_width // 8,
+            local_packs=local_width // 8,
+            threads=512,
+        )
+        payload = contract.encode_query(q)
+        device = expert_output.device
+
+        def _materialize(_tactic):
+            from b12x.comm.pcie._oneshot_epilogue_cute import compile_expert_reduce_norm_variants
+            table = compile_expert_reduce_norm_variants(payload, device.index)
+            load_programs(table)
+            return attach_programs(_DecodeExpertReduceNormState(table), *table.values())
+
+        self.plan = native_plan(
+            contract=contract, query=q, device=device, scratch_bytes=lambda _: 0,
+            compile_jobs=lambda _, __: (CompileJob.create(
+                "b12x.comm.pcie._oneshot_epilogue_cute:compile_expert_reduce_norm_variants",
+                payload, CompileJob.DEVICE_ORDINAL),),
+            materialize=_materialize,
+        )
+        self._table = None
+
+        def _prepare(st):
+            self._table = st.table
+            return PreparedCall(
+                run=lambda: self._run(expert_output, weight, up_input),
+                output=up_input,
+                owners=(runtime, expert_output, weight, up_input),
+            )
+
+        ranks = tuple(dist.get_process_group_ranks(runtime.exchange_group))
+        declare(session, (self.plan.request(
+            name=name + ".expert_reduce_norm",
+            prepare_call=_prepare,
+            collective=CollectiveRequirement(key=name + ".expert_reduce_norm", ranks=ranks),
+        ),), coordinator=coordinator)
+        self.handle = _DECODE_ERN_NEXT
+        _DECODE_ERN_NEXT += 1
+        _DECODE_ERN_OWNERS[self.handle] = self
+
+    def _run(self, expert_output, weight, output):
+        from b12x.comm.pcie.pcie_oneshot import _enable_device_slot_selection, _is_current_stream_capturing
+
+        ch = self.channel
+        st = ch._ext._state(ch._ptr)
+        capturing = _is_current_stream_capturing(expert_output.device)
+        _enable_device_slot_selection(st, capturing=capturing)
+        dev_sel = bool(st.device_slot_selection)
+        bias = int(st.slot_bias) & 1 if dev_sel else 0
+        launcher = self._table[(dev_sel, bias)]
+        table_addr, _ = ch._ext._select_table(st, expert_output.data_ptr())
+        with torch.cuda.device(expert_output.device):
+            launcher(
+                table_addr,
+                st.signal_table_address,
+                expert_output.data_ptr(),
+                weight.data_ptr(),
+                output.data_ptr(),
+                st.plain_payload_ready_region_packs,
+                int(st.eager_buffer_bytes or 0) // 16,
+                self.eps,
+                expert_output.shape[0],
+            )
+
+    def __call__(self, expert_output):
+        _decode_expert_reduce_norm(expert_output, self.weight, self.up_input, self.handle)
+        return self.up_input
 
 
 class PreparedExpertReduceNorm:

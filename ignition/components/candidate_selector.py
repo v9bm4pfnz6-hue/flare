@@ -22,9 +22,7 @@ class PreparedCandidateSelector:
         self.projection(hidden.flatten(0, -2))
 
     def prepare_shortlists(self, logits):
-        unary, ids = logits.topk(self.top_k, dim=-1, sorted=False)
-        self.unary.copy_(unary)
-        self.ids.copy_(ids)
+        torch.topk(logits, self.top_k, dim=-1, sorted=False, out=(self.unary, self.ids))
 
     def apply_shortlist(self, logits, predecessor, position):
         self._correct(logits, predecessor, position, self.unary[:, position], self.ids[:, position])

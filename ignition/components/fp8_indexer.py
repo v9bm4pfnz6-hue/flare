@@ -77,11 +77,12 @@ class PreparedFP8Indexer:
             keys, self.cache.view(torch.float8_e4m3fn), self.cache.view(torch.float32),
             slots, self.cache.stride(0), self.rotation == "hadamard", num_warps=4)
 
-    def __call__(self):
+    def __call__(self, *, weights_preloaded: bool = False):
         # The copy widens BF16 head weights exactly and the product is FP32; 32 heads need no product.
-        self.scaled_weights.copy_(self.weights)
-        if self.weight_normalization != 1.0:
-            self.scaled_weights.mul_(self.weight_normalization)
+        if not weights_preloaded:
+            self.scaled_weights.copy_(self.weights)
+            if self.weight_normalization != 1.0:
+                self.scaled_weights.mul_(self.weight_normalization)
         glm_pool.quantize_queries(*self.query_arguments, plan=self.query_plan)
         if self.packed_pages is not self.pages:
             self.packed_pages.copy_(self.pages)

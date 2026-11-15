@@ -36,6 +36,33 @@ def _rotate_yarn(Values, Positions, Frequencies, row_stride, head_stride,
     tl.store(address + 1, second * cos + first * sin)
 
 
+@triton.jit
+def _rotate_yarn_pair_copy(Query, Latent, Absorbed, Positions, Frequencies,
+                           q_row_stride, q_head_stride, l_row_stride, a_row_stride, a_head_stride,
+                           HEADS: tl.constexpr, Q_OFFSET: tl.constexpr, L_OFFSET: tl.constexpr,
+                           A_OFFSET: tl.constexpr, SCALE: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    pair = tl.arange(0, 32)
+    angle = tl.maximum(tl.load(Positions + row), 0).to(tl.float32) * tl.load(Frequencies + pair)
+    cos, sin = libdevice.cos(angle) * SCALE, libdevice.sin(angle) * SCALE
+    if head < HEADS:
+        q_addr = Query + row * q_row_stride + head.to(tl.int64) * q_head_stride + Q_OFFSET + 2 * pair
+        first, second = tl.load(q_addr).to(tl.float32), tl.load(q_addr + 1).to(tl.float32)
+        r0 = (first * cos - second * sin).to(Query.dtype.element_ty)
+        r1 = (second * cos + first * sin).to(Query.dtype.element_ty)
+        tl.store(q_addr, r0)
+        tl.store(q_addr + 1, r1)
+        a_addr = Absorbed + row * a_row_stride + head.to(tl.int64) * a_head_stride + A_OFFSET + 2 * pair
+        tl.store(a_addr, r0)
+        tl.store(a_addr + 1, r1)
+    else:
+        l_addr = Latent + row * l_row_stride + L_OFFSET + 2 * pair
+        first, second = tl.load(l_addr).to(tl.float32), tl.load(l_addr + 1).to(tl.float32)
+        tl.store(l_addr, first * cos - second * sin)
+        tl.store(l_addr + 1, second * cos + first * sin)
+
+
 class YarnRotary:
     """DeepSeek YaRN frequencies with interleaved FP32 rotation and BF16 outputs."""
 
@@ -59,6 +86,19 @@ class YarnRotary:
         torch.library.wrap_triton(_rotate_yarn)[(tensor.shape[0], tensor.shape[1] if tensor.ndim == 3 else 1)](
             tensor, positions, self.inverse, tensor.stride(0), tensor.stride(1) if tensor.ndim == 3 else 0,
             tensor.shape[-1] - 64, self.scale, num_warps=1, enable_fp_fusion=False)
+
+    def apply_pair_and_copy_tail(self, query, latent, absorbed, positions):
+        if (query.ndim != 3 or latent.ndim != 2 or absorbed.ndim != 3
+                or query.shape[0] != latent.shape[0] or absorbed.shape[:2] != query.shape[:2]
+                or query.shape[-1] < 64 or latent.shape[-1] < 64 or absorbed.shape[-1] < 64
+                or query.stride(-1) != 1 or latent.stride(-1) != 1 or absorbed.stride(-1) != 1):
+            raise ValueError("YaRN paired rotary requires matching 3D query/absorbed and 2D latent contiguous 64-channel tails")
+        heads = query.shape[1]
+        torch.library.wrap_triton(_rotate_yarn_pair_copy)[(query.shape[0], heads + 1)](
+            query, latent, absorbed, positions, self.inverse,
+            query.stride(0), query.stride(1), latent.stride(0), absorbed.stride(0), absorbed.stride(1),
+            heads, query.shape[-1] - 64, latent.shape[-1] - 64, absorbed.shape[-1] - 64,
+            self.scale, num_warps=1, enable_fp_fusion=False)
 
 
 @dataclass(frozen=True)

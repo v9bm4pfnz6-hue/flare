@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 from b12x.attention import dense_mla
 
 from ignition.components.collectives import PreparedAllReduce, PreparedChunkedAllGather
@@ -24,6 +25,45 @@ from ignition.recipes.kimi3.config import padded_width
 from ignition.recipes.kimi3.dcp import write_records
 from ignition.recipes.kimi3.latent_dspark import YarnRotary
 from ignition.recipes.kimi3.pointwise import rms_norm_columns, unpack_and_rms_norm_qkv
+
+
+@triton.jit
+def _context_5layers_kernel(KV, Positions, Slots, Frequencies,
+                            W0, W1, W2, W3, W4, H0, H1, H2, H3, H4,
+                            kv_row_stride, kv_rank_stride, page_stride, eps,
+                            LOCAL_KV: tl.constexpr, RECORDS: tl.constexpr, SCALE: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    layer_id = tl.program_id(1)
+    slot = tl.load(Slots + row).to(tl.int64)
+    if slot < 0:
+        return
+    col = tl.arange(0, 512)
+    rk = col // LOCAL_KV
+    off = layer_id * LOCAL_KV + (col % LOCAL_KV)
+    val = tl.load(KV + row * kv_row_stride + rk * kv_rank_stride + off).to(tl.float32)
+    normed = (val * tl.rsqrt(tl.sum(val * val) / 512 + eps)).to(KV.dtype.element_ty)
+    w_ptr = tl.where(layer_id == 0, W0, tl.where(layer_id == 1, W1,
+            tl.where(layer_id == 2, W2, tl.where(layer_id == 3, W3, W4))))
+    weight = tl.load(w_ptr + col).to(tl.float32)
+    kv_bf16 = (weight * normed.to(tl.float32)).to(KV.dtype.element_ty)
+    kv_clamped = tl.minimum(tl.maximum(kv_bf16.to(tl.float32), -448.0), 448.0)
+    h_ptr = tl.where(layer_id == 0, H0, tl.where(layer_id == 1, H1,
+            tl.where(layer_id == 2, H2, tl.where(layer_id == 3, H3, H4))))
+    record = h_ptr + (slot // RECORDS) * page_stride + (slot % RECORDS) * 576
+    tl.store(record + col, kv_clamped.to(H0.dtype.element_ty))
+    pair = tl.arange(0, 32)
+    angle = tl.maximum(tl.load(Positions + row), 0).to(tl.float32) * tl.load(Frequencies + pair)
+    cos, sin = libdevice.cos(angle) * SCALE, libdevice.sin(angle) * SCALE
+    c0 = 512 + 2 * pair
+    c1 = c0 + 1
+    first = tl.load(KV + row * kv_row_stride + (c0 // LOCAL_KV) * kv_rank_stride + layer_id * LOCAL_KV + (c0 % LOCAL_KV)).to(tl.float32)
+    second = tl.load(KV + row * kv_row_stride + (c1 // LOCAL_KV) * kv_rank_stride + layer_id * LOCAL_KV + (c1 % LOCAL_KV)).to(tl.float32)
+    r0 = (first * cos - second * sin).to(KV.dtype.element_ty).to(tl.float32)
+    r1 = (second * cos + first * sin).to(KV.dtype.element_ty).to(tl.float32)
+    r0 = tl.minimum(tl.maximum(r0, -448.0), 448.0)
+    r1 = tl.minimum(tl.maximum(r1, -448.0), 448.0)
+    tl.store(record + c0, r0.to(H0.dtype.element_ty))
+    tl.store(record + c1, r1.to(H0.dtype.element_ty))
 
 
 @triton.jit
@@ -174,6 +214,18 @@ class PreparedContext:
         rms_norm_columns(self.projected, self.weights.draft.hidden_norm, self.normalized, self.eps)
         self.gather_kv(self.project_kv(self.normalized))
         # Each rank contributes the same channel slice of every layer's latent projection.
+        if (len(self.weights.draft.layers) == 5 and 576 % self.world == 0
+                and all(h.ndim == 3 and h.shape[2] == 576 and h.stride(2) == 1
+                        and (h.shape[1] == 1 or h.stride(1) == 576) for h in self.histories)):
+            h0, h1, h2, h3, h4 = self.histories
+            w0, w1, w2, w3, w4 = (layer.attention["kv_norm"] for layer in self.weights.draft.layers)
+            torch.library.wrap_triton(_context_5layers_kernel)[(self.kv.shape[0], 5)](
+                self.kv, positions, self.slots, self.rotary.inverse,
+                w0, w1, w2, w3, w4, h0, h1, h2, h3, h4,
+                self.kv.stride(0), self.kv_local.shape[1], h0.stride(0), float(self.eps),
+                576 // self.world, h0.shape[1], self.rotary.scale,
+                num_warps=4, enable_fp_fusion=False)
+            return
         kv = self.kv.view(-1, self.world, self.kv_local.shape[1])[:, :, :c.layers*576//self.world]
         kv = kv.view(-1, self.world, c.layers, 576//self.world)
         for index, layer in enumerate(self.weights.draft.layers):
@@ -252,10 +304,8 @@ class DraftAttention:
             gathered, self.local_q, self.local_kv,
             w['query_norm'], w['kv_norm'], self.q_norm, self.latent, self.eps)
         self.query_project(self.q_norm)
-        self.rotary.apply(self.query, m.positions)
-        self.rotary.apply(self.latent, m.positions)
+        self.rotary.apply_pair_and_copy_tail(self.query, self.latent, self.absorbed, m.positions)
         self.absorb(self.query[:, :, :128].transpose(0, 1))
-        self.absorbed[:, :, 512:].copy_(self.query[:, :, 128:])
         stage_latent_window(self.history, self.latent, self.staged, m)
         self.lengths.copy_(torch.where(m.lengths > 0, m.starts.clamp(max=self.window)+m.lengths, 0).int())
         self.attention()
@@ -267,7 +317,7 @@ class SpeculativePreparation:
     def __init__(self, weights, pool, requests, inputs, scratch, *, completion, frame, sequence, session, workspace,
                  collectives, decoder_buffers, draft_tokens, context_runtime, page_tokens,
                  latent_runtime, context_latent_runtime, convolution_runtime, context_buffers=None,
-                 draft_temperature=1.):
+                 draft_temperature=1., result_runtime=None):
         self.page_tokens = page_tokens
         self.weights, self.tables, self.pool = weights, None, pool
         self.requests, self.inputs, self.scratch = requests, inputs, scratch
@@ -276,6 +326,7 @@ class SpeculativePreparation:
         coordinator = collectives["coordinator"]
         self.collectives = {key: collectives[key] for key in ("runtime", "vocabulary_runtime", "coordinator")}
         self.markov_runtime = None
+        self.result_runtime = result_runtime
         self.draft_temperature = draft_temperature
         layers = {i: w["attention"] for i, w in enumerate(weights.layers) if weights.config.layers[i] == "kda"}
         heads = padded_width(weights.config.text["linear_attn_config"]["num_heads"], weights.shard.world_size)

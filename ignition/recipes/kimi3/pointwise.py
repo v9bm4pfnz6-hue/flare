@@ -201,6 +201,42 @@ def _unpack_norm_kv_and_tail(Gathered, Weight, LatentOut, g_row_stride, g_rank_s
         tl.store(LatentOut + row * lat_stride + t_idx, t_val, mask=t_valid)
 
 
+@triton.jit
+def _unpack_norm_qkv_and_tail(Gathered, QWeight, KVWeight, QOut, LatentOut,
+                              g_row_stride, g_rank_stride, q_out_stride, lat_stride, eps,
+                              LOCAL_Q: tl.constexpr, LOCAL_KV: tl.constexpr,
+                              Q_WIDTH: tl.constexpr, KV_NORM_WIDTH: tl.constexpr, TAIL_WIDTH: tl.constexpr,
+                              Q_BLOCK: tl.constexpr, KV_BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    part = tl.program_id(1)
+    if part == 0:
+        q_cols = tl.arange(0, Q_BLOCK)
+        q_valid = q_cols < Q_WIDTH
+        q_rk = q_cols // LOCAL_Q
+        q_off = q_cols % LOCAL_Q
+        q_val = tl.load(Gathered + row * g_row_stride + q_rk * g_rank_stride + q_off, mask=q_valid, other=0.0).to(tl.float32)
+        q_norm = (q_val * tl.rsqrt(tl.sum(q_val * q_val) / Q_WIDTH + eps)).to(QOut.dtype.element_ty)
+        q_w = tl.load(QWeight + q_cols, mask=q_valid, other=0.0).to(tl.float32)
+        tl.store(QOut + row * q_out_stride + q_cols, (q_w * q_norm.to(tl.float32)).to(QOut.dtype.element_ty), mask=q_valid)
+        return
+    kv_cols = tl.arange(0, KV_BLOCK)
+    kv_valid = kv_cols < KV_NORM_WIDTH
+    kv_rk = kv_cols // LOCAL_KV
+    kv_off = LOCAL_Q + (kv_cols % LOCAL_KV)
+    kv_val = tl.load(Gathered + row * g_row_stride + kv_rk * g_rank_stride + kv_off, mask=kv_valid, other=0.0).to(tl.float32)
+    kv_norm = (kv_val * tl.rsqrt(tl.sum(kv_val * kv_val) / KV_NORM_WIDTH + eps)).to(LatentOut.dtype.element_ty)
+    kv_w = tl.load(KVWeight + kv_cols, mask=kv_valid, other=0.0).to(tl.float32)
+    tl.store(LatentOut + row * lat_stride + kv_cols, (kv_w * kv_norm.to(tl.float32)).to(LatentOut.dtype.element_ty), mask=kv_valid)
+    if TAIL_WIDTH > 0:
+        t_cols = tl.arange(0, 64)
+        t_valid = t_cols < TAIL_WIDTH
+        t_idx = KV_NORM_WIDTH + t_cols
+        t_rk = t_idx // LOCAL_KV
+        t_off = LOCAL_Q + (t_idx % LOCAL_KV)
+        t_val = tl.load(Gathered + row * g_row_stride + t_rk * g_rank_stride + t_off, mask=t_valid, other=0.0)
+        tl.store(LatentOut + row * lat_stride + t_idx, t_val, mask=t_valid)
+
+
 def unpack_and_rms_norm_qkv(gathered, local_q: int, local_kv: int, q_weight, kv_weight, q_norm_out, latent_out, eps: float):
     """Unpack rank-interleaved [rows, world, width] latents and apply exact 4-warp Q/KV RMSNorm + RoPE tail copy."""
     rows, world, width = gathered.shape
@@ -215,6 +251,12 @@ def unpack_and_rms_norm_qkv(gathered, local_q: int, local_kv: int, q_weight, kv_
                          "contiguous rows and a tail of at most 64 columns")
     q_block = triton.next_power_of_2(q_width)
     kv_block = triton.next_power_of_2(kv_norm_width)
+    if q_block <= 2048 and kv_block <= 2048:
+        torch.library.wrap_triton(_unpack_norm_qkv_and_tail)[(rows, 2)](
+            gathered, q_weight, kv_weight, q_norm_out, latent_out,
+            gathered.stride(0), gathered.stride(1), q_norm_out.stride(0), latent_out.stride(0), float(eps),
+            local_q, local_kv, q_width, kv_norm_width, tail_width, q_block, kv_block, num_warps=4)
+        return
     torch.library.wrap_triton(_unpack_norm_q)[(rows,)](
         gathered, q_weight, q_norm_out, gathered.stride(0), gathered.stride(1), q_norm_out.stride(0), float(eps),
         local_q, q_width, q_block, num_warps=4 if q_block <= 2048 else 8)

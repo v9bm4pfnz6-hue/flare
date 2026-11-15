@@ -416,6 +416,9 @@ class PreparedParallelDraftRound:
                 if proposal.source_logits is not None:
                     if self.markov is not None:
                         self.markov()
+                elif self.shortlisted_selector is not None and self.markov is None:
+                    # apply_shortlist fills self.logits[:, 0] with -inf and scatters pre-extracted unary + correction.
+                    self.shortlisted_selector.apply_shortlist(self.logits[:, 0], self.markov_token, i + o.logit_offset)
                 else:
                     self.logits[:, 0].copy_(
                         self.draft.scratch.logits.view(b, block, -1)[:, i + o.logit_offset].float()

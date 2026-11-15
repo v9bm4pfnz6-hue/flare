@@ -6,6 +6,8 @@
 from dataclasses import dataclass, field
 
 import torch
+import triton
+import triton.language as tl
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, rotate_half
 
 from ignition.components.candidate_selector import PreparedCandidateSelector
@@ -33,12 +35,51 @@ def finalize_vocabulary_logits(gathered_logits, logits, vocab, *, multiplier, so
     """
     if logits.shape != (gathered_logits.shape[0], vocab):
         raise ValueError("vocabulary logits must own one FP32 row per gathered row")
+    if softcap is None and multiplier == 1.0:
+        logits.copy_(gathered_logits[:, :vocab])
+        return
     values = gathered_logits[:, :vocab].float()
     if softcap is None:
         torch.mul(values, multiplier, out=logits)
     else:
         unary = torch.mul(values, multiplier)
         torch.mul((unary / softcap).tanh(), softcap, out=logits)
+
+
+@triton.jit
+def _dflash_rms_norm_kernel(Source, Weight, Indices, Out, src_stride, out_stride, eps,
+                            HAS_INDICES: tl.constexpr, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    out_row = tl.program_id(0).to(tl.int64)
+    if HAS_INDICES:
+        src_row = tl.load(Indices + out_row).to(tl.int64)
+    else:
+        src_row = out_row
+    cols = tl.arange(0, BLOCK)
+    valid = cols < WIDTH
+    val = tl.load(Source + src_row * src_stride + cols, mask=valid, other=0.0).to(tl.float32)
+    mean_sq = tl.math.div_rn(tl.sum(val * val), float(WIDTH))
+    normalized = (val * tl.rsqrt(mean_sq + eps)).to(Out.dtype.element_ty)
+    weight = tl.load(Weight + cols, mask=valid, other=0.0).to(tl.float32)
+    tl.store(Out + out_row * out_stride + cols, (weight * normalized.to(tl.float32)).to(Out.dtype.element_ty), mask=valid)
+
+
+def _rms_norm_into(source, norm_module, out, *, indices=None):
+    weight = norm_module.weight
+    eps = float(norm_module.variance_epsilon)
+    width = weight.numel()
+    block = triton.next_power_of_2(width)
+    if (source.device.type == "cuda" and source.ndim == 2 and out.ndim == 2
+            and source.shape[1] == width and out.shape[1] == width
+            and source.stride(1) == 1 and out.stride(1) == 1 and block <= 8192):
+        rows = out.shape[0]
+        torch.library.wrap_triton(_dflash_rms_norm_kernel)[(rows,)](
+            source, weight, source if indices is None else indices, out,
+            source.stride(0), out.stride(0), eps, indices is not None, width, block,
+            num_warps=4 if block <= 2048 else 8, enable_fp_fusion=False)
+        return out
+    inp = source if indices is None else source[indices]
+    out.copy_(norm_module(inp))
+    return out
 
 
 def _norm(weight, eps):
@@ -329,11 +370,11 @@ class PreparedDraft:
         s, c = self.scratch, self.weights.config.draft
         self.embedding()
         for norm, conv, attention, post_norm, mlp_conv, mlp, reduce in self.layers:
-            s.normalized.copy_(norm(s.embedding))
-            s.embedding.add_(conv.finish(attention(conv.prepare(s.normalized))))
-            s.normalized.copy_(post_norm(s.embedding))
-            s.embedding.add_(mlp_conv.finish(reduce(mlp(mlp_conv.prepare(s.normalized)))))
-        s.hidden.copy_(self.norm(s.embedding[self.metadata.sample_indices]))
+            _rms_norm_into(s.embedding, norm, s.normalized)
+            conv.finish(attention(conv.prepare(s.normalized)), residual=s.embedding)
+            _rms_norm_into(s.embedding, post_norm, s.normalized)
+            mlp_conv.finish(reduce(mlp(mlp_conv.prepare(s.normalized))), residual=s.embedding)
+        _rms_norm_into(s.embedding, self.norm, s.hidden, indices=self.metadata.sample_indices)
         self.head(s.hidden)
         # The unary transform consumes the head result in FP32.
         finalize_vocabulary_logits(s.gathered_logits, s.logits, c.text["vocab_size"],

@@ -17,9 +17,9 @@ def _round(value):
 
 
 @triton.jit
-def _convolve(X, Delta, Base, Y, N: tl.constexpr, H: tl.constexpr, GROUP: tl.constexpr,
+def _convolve(X, Delta, Base, Residual, Y, N: tl.constexpr, H: tl.constexpr, GROUP: tl.constexpr,
               WIDTH: tl.constexpr, TAPS: tl.constexpr, DS: tl.constexpr, SIDE: tl.constexpr,
-              BLOCK: tl.constexpr):
+              HAS_RESIDUAL: tl.constexpr, BLOCK: tl.constexpr):
     offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     row, feature = offset // H, offset % H
     valid = offset < N * H
@@ -32,6 +32,9 @@ def _convolve(X, Delta, Base, Y, N: tl.constexpr, H: tl.constexpr, GROUP: tl.con
         coefficient = _round(base + delta)
         product = _round(coefficient.to(tl.float32) * x)
         total = _round(total.to(tl.float32) + product.to(tl.float32))
+    if HAS_RESIDUAL:
+        res = tl.load(Residual + offset, valid, other=0).to(tl.float32)
+        total = _round(total.to(tl.float32) + res)
     tl.store(Y + offset, total, valid)
 
 
@@ -67,10 +70,11 @@ class PreparedGroupedConvolution:
         self.project = UnquantizedProjection(source, weights["projection"], local,
                                              session=session, name=name + ".coefficients")
 
-    def convolve(self, source, side, output):
+    def convolve(self, source, side, output, *, residual=None):
         torch.library.wrap_triton(_convolve)[(triton.cdiv(source.numel(), 256),)](
-            source, self.coefficients, self.base, output, self.tokens, self.hidden, self.group_size,
-            self.block_size, self.taps, self.coefficients.stride(0), side, 256)
+            source, self.coefficients, self.base, source if residual is None else residual, output,
+            self.tokens, self.hidden, self.group_size,
+            self.block_size, self.taps, self.coefficients.stride(0), side, residual is not None, 256)
         return output
 
     def prepare(self, source):
@@ -79,5 +83,7 @@ class PreparedGroupedConvolution:
             self.gather(local)
         return self.convolve(source, 0, self.before)
 
-    def finish(self, source):
+    def finish(self, source, *, residual=None):
+        if residual is not None:
+            return self.convolve(source, 1, residual, residual=residual)
         return self.convolve(source, 1, self.after)

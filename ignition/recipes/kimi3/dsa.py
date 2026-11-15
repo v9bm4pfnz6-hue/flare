@@ -24,7 +24,9 @@ from .projections import prepare_projection
 
 @triton.jit
 def _layernorm128_write_keys(KeyInput, NormWeight, NormBias, KeyBf16Out, Cache, ScaleCache, Slots,
-                             in_stride, key_stride, cache_stride, eps, ROTATE: tl.constexpr):
+                             HeadWeightsIn, ScaledWeightsOut,
+                             in_stride, key_stride, cache_stride, hw_in_stride, hw_out_stride, eps,
+                             ROTATE: tl.constexpr, WIDEN_HEAD_WEIGHTS: tl.constexpr, HEADS: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     dim = tl.arange(0, 128)
     x = tl.load(KeyInput + row * in_stride + dim).to(tl.float32)
@@ -38,6 +40,10 @@ def _layernorm128_write_keys(KeyInput, NormWeight, NormBias, KeyBf16Out, Cache, 
     slot = tl.load(Slots + row)
     _write_pool(Cache, ScaleCache, slot, y_bf16, dim, dim < 128, slot >= 0,
                 cache_stride, 64, 128, 448.0, ROTATE)
+    if WIDEN_HEAD_WEIGHTS:
+        hw_mask = dim < HEADS
+        hw = tl.load(HeadWeightsIn + row * hw_in_stride + dim, mask=hw_mask, other=0.0).to(tl.float32)
+        tl.store(ScaledWeightsOut + row * hw_out_stride + dim, hw, mask=hw_mask)
 
 # Slice selection and its cross-rank candidate exchange so prefill scratch is context-independent.
 SELECTION_ROWS = 32
@@ -258,11 +264,14 @@ class PreparedDSA:
         m, shards = self.metadata, self.shards
         self.project(self.query_residual)
         st0 = self.stages[0][2]
+        widen_hw = len(self.stages) == 1 and st0.weight_normalization == 1.0 and st0.weights.shape[1] <= 128
         torch.library.wrap_triton(_layernorm128_write_keys)[(self.rows,)](
             self.key_input, self.norm_weight, self.norm_bias, self.key,
             st0.cache.view(torch.float8_e4m3fn), st0.cache.view(torch.float32), self.slots,
-            self.key_input.stride(0), self.key.stride(0), st0.cache.stride(0), float(self.eps),
-            st0.rotation == 'hadamard', num_warps=4)
+            st0.weights, st0.scaled_weights,
+            self.key_input.stride(0), self.key.stride(0), st0.cache.stride(0),
+            st0.weights.stride(0), st0.scaled_weights.stride(0), float(self.eps),
+            st0.rotation == 'hadamard', widen_hw, st0.weights.shape[1], num_warps=4)
         for begin, end, selector, merge, quantized, gather, attention, combine, lse, paired, branch in self.stages:
             count = end - begin
             positions, pages = m.positions[begin:end], m.token_page_table[begin:end]
@@ -274,8 +283,10 @@ class PreparedDSA:
             if paired is not None:
                 clamp_cast_fp8_e4m3(self.query[begin:end], quantized)
                 paired(quantized.view(count, -1), self.local_index_query[begin:end].view(count, -1))
-            selector()
+            selector(weights_preloaded=widen_hw)
             started_branch = False
+            fused_records = (merge is not None and not self.gathered_context
+                             and getattr(merge, "supports_fused_records", False))
             if merge is None:
                 selected = self.local[:count]
                 if branch is not None and not self.gathered_context:
@@ -285,10 +296,14 @@ class PreparedDSA:
                 merge.collect()
                 if branch is not None and not self.gathered_context:
                     # Start quantize + query all-gather on auxiliary_stream right after score exchange,
-                    # overlapping with DSATiledTopk + _select_share + selected_local_records on main.
+                    # overlapping with fused candidate-share + record mapping on main.
                     _start_dsa_query_branch(branch, self.stream_handle, self.query[begin:end], quantized)
                     started_branch = True
-                selected = merge.merge_result()
+                if fused_records:
+                    merge.merge_records(positions, pages, page_size=PAGE_TOKENS,
+                        output=self.physical[:count], counts=self.counts[:count])
+                else:
+                    selected = merge.merge_result()
             if self.gathered_context:
                 if begin == 0:
                     self.window[0:1].zero_()
@@ -301,7 +316,7 @@ class PreparedDSA:
                 physical = torch.where(physical != torch.iinfo(torch.int32).max, physical, -1)
                 self.physical[:count].copy_(physical)
                 self.counts[:count].copy_(lengths)
-            else:
+            elif not fused_records:
                 selected_local_records(selected, positions, pages, world=shards.world,
                     rank=shards.owner, page_size=PAGE_TOKENS,
                     output=self.physical[:count], counts=self.counts[:count])

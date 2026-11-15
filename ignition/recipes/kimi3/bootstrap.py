@@ -28,7 +28,8 @@ from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.preparation.collectives import (CollectivePreparation, create_all_gather_runtime,
                                               create_all_reduce_runtime, create_single_round_all_reduce_runtime,
-                                              create_dma_all_reduce_runtime, create_head_exchange)
+                                              create_dma_all_reduce_runtime, create_head_exchange,
+                                              create_result_broadcast_runtime)
 from .routing import create_route_runtime
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.capture import capture_forwards
@@ -372,6 +373,18 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
         vocabulary_collective = create_all_gather_runtime(group, device,
             max_rows=max(config.decode_samples, slots * (config.draft_tokens or 1)),
             columns=local_vocabulary * shard.world_size, ipc=package_storage.peer_storage)
+        result_collective = None
+        if shard.world_size > 1:
+            result_layouts = [dict(sampled=((slots,), torch.int32), valid=((slots,), torch.bool),
+                                   maximum=((slots,), torch.float32), mass=((slots, 1), torch.float32))]
+            if drafting:
+                from ignition.components.draft_sampling import PreparedDraftDistribution
+                from ignition.components.speculation import SpeculativeAcceptance
+                result_layouts.append(SpeculativeAcceptance.broadcast_layout(slots, max(config.speculative_widths)))
+                if config.draft_tokens:
+                    result_layouts.append(PreparedDraftDistribution.broadcast_layout(slots))
+            result_collective = create_result_broadcast_runtime(group, device, layouts=tuple(result_layouts),
+                                                                ipc=package_storage.peer_storage)
         embedding_collective = create_all_gather_runtime(group, device, max_rows=prefill_gather_rows,
             columns=local_hidden * shard.world_size, ipc=package_storage.peer_storage)
         context_collective = markov_collective = draft_context_collective = convolution_collective = None
@@ -604,7 +617,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
         speculation = SpeculativePreparation(weights, pool, requests, inputs, decode_storage, completion=completion,
             frame=frame, sequence=sequence, session=session, workspace=arena, collectives=collectives,
             decoder_buffers=decoder_buffers, draft_tokens=config.draft_tokens, context_runtime=context_collective,
-            page_tokens=config.page_tokens, draft_temperature=config.draft_temperature, **extra)
+            page_tokens=config.page_tokens, draft_temperature=config.draft_temperature,
+            result_runtime=result_collective, **extra)
         speculation.block_verification = config.block_verification
     modes = (True, False) if drafting else (False,)
     count = (len(modes) * (prefill_graph_count(prefill_sizes, scoring) + 4 * len(batch_sizes)) + len(batch_sizes)
@@ -647,7 +661,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
                     forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
                         coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
                         context_factory=(None if speculation is None or not enabled
-                                         else speculation.forwards.context))
+                                         else speculation.forwards.context),
+                        result_runtime=result_collective)
                     add(name, forward, kind, rows, capacity if mode == "prefill" else 1,
                         (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and patches else ())),
                         enabled=enabled)
