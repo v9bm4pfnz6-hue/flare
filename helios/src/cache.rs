@@ -544,19 +544,21 @@ impl PrefixCheckpointCache {
         })
     }
 
-    /// A standalone, older prompt that costs fewer tokens to recompute can give
-    /// up its row before a shared prefix. Otherwise the first extension's
-    /// terminal row may immediately discard the state that the next suffix needs.
+    /// An older leaf that costs fewer tokens to recompute can give up its row
+    /// before a shared prefix. Its parent still covers the earlier history.
     fn cheaper_leaf_than_prefix(&self, node: &Checkpoint) -> Option<CheckpointId> {
         if !node.branch_prefix {
             return None;
         }
-        let start = node.parent.map_or(0, |id| self.nodes[&id].prefix.consumed_tokens);
-        let saved = node.prefix.consumed_tokens - start;
+        let suffix_tokens = |checkpoint: &Checkpoint| {
+            let start = checkpoint.parent.map_or(0, |id| self.nodes[&id].prefix.consumed_tokens);
+            checkpoint.prefix.consumed_tokens - start
+        };
+        let saved = suffix_tokens(node);
         self.nodes.values()
             .filter(|leaf| {
-                leaf.ready && leaf.pins == 0 && leaf.child_count == 0 && leaf.parent.is_none()
-                    && leaf.accessed < node.accessed && leaf.prefix.consumed_tokens < saved
+                leaf.ready && leaf.pins == 0 && leaf.child_count == 0
+                    && leaf.accessed < node.accessed && suffix_tokens(leaf) < saved
             })
             .min_by_key(|leaf| (leaf.accessed, leaf.id))
             .map(|leaf| leaf.id)

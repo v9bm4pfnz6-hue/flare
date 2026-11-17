@@ -181,6 +181,28 @@ fn extending_a_cached_reference_keeps_it_for_the_next_different_suffix() {
     assert_eq!(s.plan_admission(&next).unwrap().resident_tokens(), 1200);
 }
 
+#[test]
+fn an_older_short_suffix_can_free_a_row_without_losing_either_document() {
+    let mut s = scheduler_with_concurrency(8, false, 64, 1);
+    s.policy.message_checkpoints = MessageCheckpoints::Coalesced;
+    let first = spec(None, 256, 1);
+    let handle = s.admit(first.clone()).unwrap();
+    finish(&mut s, handle);
+    for token in 700..706 {
+        let mut turn = spec(None, 260, 1);
+        turn.prompt[256] = token;
+        let handle = s.admit(turn).unwrap();
+        finish(&mut s, handle);
+    }
+    let mut document = spec(None, 1300, 8);
+    document.prompt[0] = 800;
+    let handle = s.admit(document.clone()).unwrap();
+    finish(&mut s, handle);
+    document.prompt[1200..].fill(900);
+    assert_eq!(s.plan_admission(&document).unwrap().resident_tokens(), 1024);
+    assert_eq!(s.plan_admission(&first).unwrap().resident_tokens(), 256);
+}
+
 fn finish(s: &mut RequestScheduler, h: RequestHandle) -> CheckpointId {
     for _ in 0..250 {
         if s.request(h).unwrap().phase == RequestPhase::Finishing {
