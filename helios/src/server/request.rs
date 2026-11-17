@@ -809,6 +809,21 @@ mod tests {
     }
 
     #[test]
+    fn inclusive_top_p_range_preserves_the_requested_value_and_omitted_default() {
+        let defaults = SamplingParameters::default();
+        let ranges = SamplingRanges {
+            top_p: Some(SamplingRange { min: 0., max: 1. }),
+            ..Default::default()
+        };
+        for (input, expected) in [(-1., 0.), (0., 0.), (1e-40, 1e-40), (0.9, 0.9), (1., 1.), (2., 1.)] {
+            let body = serde_json::json!({"top_p": input});
+            let result = sampling_parameters(body.as_object().unwrap(), &defaults, &ranges).unwrap();
+            assert_eq!(result.top_p, expected);
+        }
+        assert_eq!(sampling_parameters(&Map::new(), &defaults, &ranges).unwrap().top_p, defaults.top_p);
+    }
+
+    #[test]
     fn sampling_clamps_at_inclusive_model_bounds_before_validation_and_narrowing() {
         let defaults = SamplingParameters::default();
         let ranges = SamplingRanges {

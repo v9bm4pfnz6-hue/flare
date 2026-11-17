@@ -26,9 +26,10 @@ def prepare(snapshot, plan, **kwargs):
 
 RECIPE = replace(KIMI3, name="kimi31", served_model_name="Kimi-K3.1-Pro", prepare=prepare,
     context=1048576,
+    # Model-card default. The local deployment admits the full top-p interval.
     # https://huggingface.co/moonshotai/Kimi-K3.1-Pro#3-evaluation-results
     sampling_defaults=SamplingDefaults(temperature=1., top_p=.95, top_k=-1,
-                                      ranges={"top_p": SamplingRange(.95, 1.)}),
+                                      ranges={"top_p": SamplingRange(0., 1.)}),
     checkpoints=(Checkpoint(alias="kimi-k3.1-pro", repository="moonshotai/Kimi-K3.1-Pro",
         revision="6d0a0202956796543364d666ab19c6ad1a494ee1", architecture="KimiK31ForConditionalGeneration",
         stored_bytes=1_561_217_377_280, device_bytes=1_496_756_986_630, draft_bytes=5_373_504_512),),

@@ -20,6 +20,7 @@ import triton.language as tl
 from .completion import CompletionOutputs, completion_record_capacity
 from .logprobs import PreparedLogprobs
 from .capacity import BATCH_CAPACITIES
+from .sampling_parameters import graph_top_p
 from .flashinfer_sampling import filter_probabilities_out, probability_filter_workspace, sample_probabilities
 from ignition.preparation.scratch import bind_scratch
 
@@ -53,10 +54,10 @@ class RequestAdmission:
             value = getattr(self, name)
             if not math.isfinite(value) or abs(value) > torch.finfo(torch.float32).max:
                 raise ValueError(f"{name} must be finite FP32")
-            if name in ("temperature", "top_p", "repetition_penalty") and 0 < value < torch.finfo(torch.float32).tiny:
+            if name in ("temperature", "repetition_penalty") and 0 < value < torch.finfo(torch.float32).tiny:
                 raise ValueError(f"{name} must be a positive normal FP32 value")
-        if self.temperature <= 0 or not 0 < self.top_p <= 1 or not 0 <= self.min_p <= 1 or self.repetition_penalty <= 0:
-            raise ValueError("require temperature > 0, 0 < top_p <= 1, 0 <= min_p <= 1 and repetition_penalty > 0")
+        if self.temperature <= 0 or not 0 <= self.top_p <= 1 or not 0 <= self.min_p <= 1 or self.repetition_penalty <= 0:
+            raise ValueError("require temperature > 0, 0 <= top_p <= 1, 0 <= min_p <= 1 and repetition_penalty > 0")
         if len(self.eos_token_ids) > EOS_CAPACITY or any(type(x) is not int or not 0 <= x < vocab_size for x in self.eos_token_ids):
             raise ValueError(f"EOS requires at most {EOS_CAPACITY} vocabulary token IDs")
 
@@ -144,7 +145,7 @@ class DeviceRequestState:
         self.seed[slot:slot + 1].copy_(torch.tensor([admission.seed], dtype=torch.uint64))
         self.rng_counter[slot] = 0
         self.histogram[slot].copy_(torch.bincount(ids, minlength=self.vocab_size).to(torch.int32))
-        self.parameters[slot].copy_(torch.tensor((admission.temperature, admission.top_p, admission.min_p,
+        self.parameters[slot].copy_(torch.tensor((admission.temperature, graph_top_p(admission.top_p), admission.min_p,
             admission.repetition_penalty, admission.presence_penalty, admission.frequency_penalty), dtype=torch.float32))
         self.top_k[slot] = admission.top_k
         self.max_new_tokens[slot] = admission.max_new_tokens
@@ -210,7 +211,7 @@ class AdmissionBuffers:
         self.admission_slots[row] = slot
         self.admission_generations[row] = admission.generation
         self.admission_seed_bits[row:row + 1].copy_(torch.tensor([admission.seed], dtype=torch.uint64).view(torch.int64))
-        self.admission_parameters[row].copy_(torch.tensor((admission.temperature, admission.top_p, admission.min_p,
+        self.admission_parameters[row].copy_(torch.tensor((admission.temperature, graph_top_p(admission.top_p), admission.min_p,
             admission.repetition_penalty, admission.presence_penalty, admission.frequency_penalty), dtype=torch.float32))
         self.admission_top_k[row] = admission.top_k
         self.admission_max_new_tokens[row] = admission.max_new_tokens

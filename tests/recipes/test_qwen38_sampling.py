@@ -45,7 +45,7 @@ def test_philox_random123_zero_vector_and_uniform_distribution():
 
 @pytest.mark.parametrize("changes", [
     {"seed": -1}, {"seed": 2**64}, {"generation": 0}, {"generation": True},
-    {"temperature": 0.}, {"temperature": -0.}, {"temperature": -1}, {"temperature": float("nan")}, {"top_p": 0},
+    {"temperature": 0.}, {"temperature": -0.}, {"temperature": -1}, {"temperature": float("nan")}, {"top_p": -0.01},
     {"temperature": 1e-100}, {"repetition_penalty": 1e100},
     {"min_p": 1.1}, {"repetition_penalty": 0}, {"top_k": 248321},
     {"max_new_tokens": -1}, {"eos_token_ids": tuple(range(9))},
@@ -54,6 +54,21 @@ def test_philox_random123_zero_vector_and_uniform_distribution():
 def test_admission_rejects_invalid_contract(changes):
     with pytest.raises(ValueError):
         replace(RequestAdmission(1, 1), **changes).validate()
+
+
+@pytest.mark.parametrize("top_p", [0., 1e-40, .9, 1.])
+def test_top_p_encoding_matches_direct_and_native_inputs(top_p):
+    from ignition.direct.scheduler import SamplingParameters
+
+    expected = torch.tensor(max(top_p, torch.finfo(torch.float32).tiny), dtype=torch.float32)
+    admission = RequestAdmission(1, 3, top_p=top_p, eos_token_ids=())
+    state = DeviceRequestState.allocate("cpu", vocab_size=32)
+    state.admit(0, admission, [])
+    assert state.parameters[0, 1] == expected
+    buffers = AdmissionBuffers.allocate("cpu", vocab_size=32)
+    buffers.stage(0, 0, admission, [])
+    assert buffers.admission_parameters[0, 1] == expected
+    assert torch.tensor(SamplingParameters(top_p=top_p).values()[1], dtype=torch.float32) == expected
 
 
 def test_admission_full_prompt_counts_prefix_hit_explicit_eos_and_uint64_seed():

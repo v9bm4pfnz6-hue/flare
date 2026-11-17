@@ -40,6 +40,7 @@ from types import MappingProxyType
 import numpy as np
 
 from ignition.components.capacity import completion_token_capacity
+from ignition.components.sampling_parameters import graph_top_p
 
 from .policy import Accounting, Policy
 
@@ -194,14 +195,14 @@ class SamplingParameters:
             raise AdmissionError("sampling parameters must be finite")
         if self.temperature <= 0:
             raise AdmissionError("temperature must be positive; greedy decoding is not supported")
-        if not 0 < self.top_p <= 1 or not 0 <= self.min_p <= 1 or self.repetition_penalty <= 0:
-            raise AdmissionError("require 0 < top_p <= 1, 0 <= min_p <= 1 and repetition_penalty > 0")
+        if not 0 <= self.top_p <= 1 or not 0 <= self.min_p <= 1 or self.repetition_penalty <= 0:
+            raise AdmissionError("require 0 <= top_p <= 1, 0 <= min_p <= 1 and repetition_penalty > 0")
         if type(self.seed) is not int or not 0 <= self.seed < 1 << 64 or type(self.top_k) is not int:
             raise AdmissionError("seed must be a uint64 and top_k an integer")
 
     def values(self):
         """The six FP32 admission parameters, in Helios's order."""
-        return (self.temperature, self.top_p, self.min_p, self.repetition_penalty,
+        return (self.temperature, graph_top_p(self.top_p), self.min_p, self.repetition_penalty,
                 self.presence_penalty, self.frequency_penalty)
 
 

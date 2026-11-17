@@ -217,7 +217,11 @@ impl SamplingParameters {
     pub(crate) fn values(&self) -> [f32; 6] {
         [
             self.temperature,
-            self.top_p,
+            // Prepared graphs require a normal positive mass. At zero the
+            // nucleus consists of the most probable token(s), including ties.
+            // Its maximum probability is at least 1 / vocabulary_size, so the
+            // smallest normal FP32 mass has exactly the same support.
+            self.top_p.max(f32::MIN_POSITIVE),
             self.min_p,
             self.repetition_penalty,
             self.presence_penalty,
@@ -238,10 +242,10 @@ impl SamplingParameters {
             ));
         }
         if self.values().iter().any(|value| !value.is_finite())
-            || !(0. < self.top_p && self.top_p <= 1.)
+            || !(0. ..=1.).contains(&self.top_p)
             || !(0. ..=1.).contains(&self.min_p)
             || self.repetition_penalty <= 0.
-            || [self.temperature, self.top_p, self.repetition_penalty]
+            || [self.temperature, self.repetition_penalty]
                 .iter()
                 .any(|value| *value > 0. && *value < f32::MIN_POSITIVE)
             || self.top_k < -1

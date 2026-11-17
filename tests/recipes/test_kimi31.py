@@ -79,6 +79,7 @@ def test_draft_geometry_and_target_identity(raw, field, value):
 def test_recipe_preserves_image_capacity_and_sampling():
     assert RECIPE.max_images == 4
     assert RECIPE.sampling_defaults.top_p == .95
+    assert RECIPE.sampling_defaults.as_dict()["ranges"]["top_p"] == {"min": 0., "max": 1.}
     assert RECIPE.sampling_defaults.temperature == 1.
     assert RECIPE.sampling_defaults.top_k == -1
     assert RECIPE.max_draft_tokens == 7
