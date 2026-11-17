@@ -143,6 +143,25 @@ fn shared_document_reuses_a_completed_prefill_chunk_within_the_snapshot_budget()
         finish(&mut s, handle);
     }
 }
+
+#[test]
+fn earlier_short_prompts_do_not_displace_a_recent_shared_document_chunk() {
+    let mut s = scheduler_with_concurrency(8, false, 64, 1);
+    s.policy.message_checkpoints = MessageCheckpoints::Coalesced;
+    for first_token in 700..707 {
+        let mut short = spec(None, 64, 1);
+        short.prompt[0] = first_token;
+        let handle = s.admit(short).unwrap();
+        finish(&mut s, handle);
+    }
+    let document = spec(None, 1300, 8);
+    let handle = s.admit(document.clone()).unwrap();
+    finish(&mut s, handle);
+    let mut next = document;
+    next.prompt[1200..].fill(999);
+    assert_eq!(s.plan_admission(&next).unwrap().resident_tokens(), 1024);
+}
+
 fn finish(s: &mut RequestScheduler, h: RequestHandle) -> CheckpointId {
     for _ in 0..250 {
         if s.request(h).unwrap().phase == RequestPhase::Finishing {

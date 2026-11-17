@@ -65,6 +65,7 @@ pub struct Checkpoint {
     direct_pins: u64,
     pins: u64,
     accessed: u64,
+    chunk_boundary: bool,
 }
 
 impl Checkpoint {
@@ -264,6 +265,15 @@ impl PrefixCheckpointCache {
         history: &PrefixHistory,
         proposal: &Publication,
     ) -> Result<PublishResult> {
+        self.publish_with_chunk_hint(history, proposal, false)
+    }
+
+    pub(crate) fn publish_with_chunk_hint(
+        &mut self,
+        history: &PrefixHistory,
+        proposal: &Publication,
+        chunk_boundary: bool,
+    ) -> Result<PublishResult> {
         self.history_matches(history)?;
         let prefix = history.key_at(proposal.consumed_tokens).ok_or(
             "checkpoint endpoint must be an existing nonempty prefix in the supplied history",
@@ -333,6 +343,7 @@ impl PrefixCheckpointCache {
             self.clock = tick;
             let existing = self.nodes.get_mut(&id).unwrap();
             existing.accessed = tick;
+            existing.chunk_boundary |= chunk_boundary;
             let ready = existing.ready;
             for ancestor in parent_chain {
                 let node = self.nodes.get_mut(&ancestor).unwrap();
@@ -360,6 +371,7 @@ impl PrefixCheckpointCache {
             direct_pins: 0,
             pins: 0,
             accessed: tick,
+            chunk_boundary,
         };
         self.next_id = next_id;
         self.clock = tick;
@@ -528,6 +540,20 @@ impl PrefixCheckpointCache {
         })
     }
 
+    /// A standalone, older prompt that costs fewer tokens to recompute can give
+    /// up its row before a document chunk. Otherwise allocating that document's
+    /// own terminal row may immediately discard its reusable interior state.
+    fn cheaper_leaf_than_chunk(&self, node: &Checkpoint) -> Option<CheckpointId> {
+        if !node.chunk_boundary {
+            return None;
+        }
+        let start = node.parent.map_or(0, |id| self.nodes[&id].prefix.consumed_tokens);
+        let saved = node.prefix.consumed_tokens - start;
+        self.nodes.values().filter(|leaf| leaf.ready && leaf.pins == 0 && leaf.child_count == 0
+            && leaf.parent.is_none() && leaf.accessed < node.accessed && leaf.prefix.consumed_tokens < saved)
+            .min_by_key(|leaf| (leaf.accessed, leaf.id)).map(|leaf| leaf.id)
+    }
+
     /// Thin dense checkpoint chains before retiring endpoints under snapshot pressure.
     /// Only advance_completed permits reuse of the returned storage.
     pub fn evict(&mut self, target: EvictionTarget) -> EvictionReport {
@@ -554,7 +580,7 @@ impl PrefixCheckpointCache {
                                 node.id,
                             )
                         })
-                        .map(|(node, _)| node.id)
+                        .map(|(node, _)| self.cheaper_leaf_than_chunk(node).unwrap_or(node.id))
                 })
                 .flatten();
             let candidate = interior.or_else(|| {

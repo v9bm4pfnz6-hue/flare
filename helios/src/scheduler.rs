@@ -2780,7 +2780,9 @@ impl RequestScheduler {
             && request.prompt_tokens - (capture.consumed_tokens as usize)
                 < self.capabilities.page_tokens
             && request.plans_prompt_capture();
-        let result = self.cache.publish(&history, &proposal)?;
+        let result = self.cache.publish_with_chunk_hint(
+            &history, &proposal, matches!(capture.kind, BoundaryKind::Chunk),
+        )?;
         if let PublishResult::Created { id, ready } = result {
             if !ready {
                 return Err("completed boundary copy was not GPU-ready".into());
