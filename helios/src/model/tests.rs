@@ -377,7 +377,7 @@ fn admission_rejects_nonfinite_parameters_and_inconsistent_positions() {
     );
     assert!(
         SamplingParameters {
-            top_p: f32::from_bits(1),
+            top_p: -0.01,
             ..Default::default()
         }
         .validate()
@@ -392,6 +392,16 @@ fn admission_rejects_nonfinite_parameters_and_inconsistent_positions() {
         .validate()
         .is_ok()
     );
+}
+
+#[test]
+fn zero_and_subnormal_top_p_pack_the_smallest_nonempty_nucleus() {
+    for top_p in [0., f32::from_bits(1), f32::MIN_POSITIVE, 0.9, 1.] {
+        let parameters = SamplingParameters { top_p, ..Default::default() };
+        parameters.validate().unwrap();
+        assert_eq!(parameters.top_p, top_p);
+        assert_eq!(parameters.values()[1], top_p.max(f32::MIN_POSITIVE));
+    }
 }
 
 fn assert_state_bindings(

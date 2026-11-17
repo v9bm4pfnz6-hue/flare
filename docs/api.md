@@ -538,7 +538,10 @@ and valid sampler values; temperature bounds are positive. For example,
 Malformed types still return HTTP 400; `top_k` must be an integer. `seed` remains
 request-controlled and uses its packaged default when omitted. Sampling defaults
 and ranges come from the model author's recommendations declared in the recipe,
-except for DeepSeek V4.1's repetition-penalty range based on measured use.
+except for DeepSeek V4.1's repetition-penalty range based on measured use and the
+local Kimi K3.1 Pro operator's top-p range of [0, 1]. K3.1 defaults to 0.95
+when the field is omitted. At zero, the nucleus consists of the highest-probability
+token and any tokens tied with it after the preceding filters.
 
 The recipes use these default-mode settings. Parameters without an interval in
 the table are fixed at their defaults. Bounds span the minimum and maximum values

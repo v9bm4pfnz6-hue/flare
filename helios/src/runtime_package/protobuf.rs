@@ -470,7 +470,7 @@ mod tests {
                 .contains("sampling top_k")
         );
         let mut value = defaults();
-        value.top_p = Some(0.);
+        value.top_p = Some(-0.01);
         assert!(sampling_defaults(value).is_err());
         let mut value = defaults();
         value.temperature = Some(f32::NAN);
