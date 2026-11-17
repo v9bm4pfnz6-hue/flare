@@ -152,7 +152,7 @@ impl RequestScheduler {
 
     pub(super) fn host_prefix_ranking(&self, available: &[usize], drafts: usize, width: usize,
         values: &[LaneValue; REQUEST_LANES], optimistic: bool) -> HostPrefixRanking {
-        let mut probabilities = vec![vec![0.0; self.capabilities.completion_token_capacity - 1]; REQUEST_LANES];
+        let mut probabilities = vec![Vec::new(); REQUEST_LANES];
         let mut scores = Vec::new();
         for &slot in available {
             let request = self.slots[slot].request.as_ref().unwrap();
@@ -299,6 +299,9 @@ impl RequestScheduler {
             let request = entry.request.as_ref()?;
             (request.phase == RequestPhase::Decode && self.eligible(request)).then_some(slot)
         }).collect();
+        if available.is_empty() {
+            return;
+        }
         let mut forecasts = HashMap::new();
         let mut fixed_prefixes = HashMap::new();
         let mut host_rankings = HashMap::new();
@@ -374,7 +377,9 @@ impl RequestScheduler {
             // Alternate bounded orderings expose long useful prefixes, delivery
             // fairness, and short tails. Every cohort is priced by its causal
             // prefix allocation and the full measured physical B/D/W/P round.
-            for ordering in 0..3 {
+            // With one eligible lane all three orderings produce exactly the same cohort.
+            let orderings = if available.len() == 1 { 1 } else { 3 };
+            for ordering in 0..orderings {
                 order.clear();
                 order.extend(available.iter().map(|&slot| (slot, match ordering {
                     0 => full[slot], 1 => base[slot], _ => full[slot] / limits[slot] as f64 })));

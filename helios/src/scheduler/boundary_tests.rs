@@ -125,6 +125,24 @@ fn stop_at_capture(s: &mut RequestScheduler, handle: RequestHandle, endpoint: u6
     }
     panic!("endpoint not scheduled");
 }
+
+#[test]
+fn shared_document_reuses_a_completed_prefill_chunk_within_the_snapshot_budget() {
+    for (snapshots, expected) in [(8, 0), (32, 1024)] {
+        let mut s = scheduler(snapshots, false);
+        s.policy.message_checkpoints = MessageCheckpoints::Coalesced;
+        let first = spec(None, 1300, 3);
+        let handle = s.admit(first.clone()).unwrap();
+        finish(&mut s, handle);
+        let mut branch = first;
+        branch.prompt[1200..].fill(777);
+        let plan = s.plan_admission(&branch).unwrap();
+        assert_eq!(plan.resident_tokens(), expected);
+        let handle = s.admit(branch).unwrap();
+        assert_eq!(s.request(handle).unwrap().reused_prompt_tokens(), expected);
+        finish(&mut s, handle);
+    }
+}
 fn finish(s: &mut RequestScheduler, h: RequestHandle) -> CheckpointId {
     for _ in 0..250 {
         if s.request(h).unwrap().phase == RequestPhase::Finishing {

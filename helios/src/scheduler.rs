@@ -202,6 +202,7 @@ pub enum RequestPhase {
 #[derive(Clone, Copy, Debug)]
 enum BoundaryKind {
     Message,
+    Chunk,
     Prompt,
     ConditionedWindow,
 }
@@ -288,6 +289,16 @@ pub struct LiveRequest {
 impl LiveRequest {
     fn plans_prompt_capture(&self) -> bool {
         self.checkpoint_budget >= 2 && self.max_new_tokens > 1
+    }
+
+    /// A document with a different ending can reuse this completed chunk.
+    /// Leave room for both the prompt and terminal checkpoints.
+    fn can_capture_interior_chunk(&self, endpoint: u64, chunk: u64) -> bool {
+        let remaining = (self.prompt_tokens as u64).saturating_sub(endpoint);
+        self.pending == 0 && self.checkpoint_budget >= 3 && self.plans_prompt_capture()
+            && self.message_boundaries.is_empty() && self.prefill_spans.is_empty()
+            && self.conditioned_windows.is_empty() && (1..=chunk).contains(&remaining)
+            && endpoint.saturating_sub(self.prefix_tokens) >= chunk
     }
 
     fn prefill_kind(&self) -> GraphKind {
@@ -2493,6 +2504,8 @@ impl RequestScheduler {
         let step = submission.step;
         let now_ns = self.now_ns;
         let proposal_source = self.proposal_source;
+        let chunk = self.limits.prefill_chunk_size as u64;
+        let coalesced = self.policy.message_checkpoints == MessageCheckpoints::Coalesced;
         let mut acceptance_observations: Vec<(usize, usize, bool, Option<Vec<f32>>)> = Vec::new();
         let mut useful_tokens = [0u64; REQUEST_LANES];
         let mut generated = Vec::new();
@@ -2629,6 +2642,10 @@ impl RequestScheduler {
                     && endpoint > request.prefix_tokens
                 {
                     Some(BoundaryKind::Message)
+                } else if coalesced && kind == GraphKind::Prefill && !finished
+                    && request.can_capture_interior_chunk(endpoint, chunk)
+                {
+                    Some(BoundaryKind::Chunk)
                 } else {
                     None
                 }
@@ -2707,7 +2724,7 @@ impl RequestScheduler {
             if let Some(snapshot) = snapshot {
                 if let Some(kind) = kind {
                     match kind {
-                        BoundaryKind::Message => request.message_snapshot = Some(snapshot),
+                        BoundaryKind::Message | BoundaryKind::Chunk => request.message_snapshot = Some(snapshot),
                         BoundaryKind::Prompt => request.prompt_snapshot = Some(snapshot),
                         BoundaryKind::ConditionedWindow => {}
                     }
@@ -2788,12 +2805,13 @@ impl RequestScheduler {
         }
         match capture.kind {
             BoundaryKind::Message => self.stats.message_checkpoints += 1,
+            BoundaryKind::Chunk => {}
             BoundaryKind::Prompt => self.stats.prompt_checkpoints += 1,
             BoundaryKind::ConditionedWindow => unreachable!(),
         }
         let request = self.request_mut(handle)?;
         match capture.kind {
-            BoundaryKind::Message => request.message_snapshot = None,
+            BoundaryKind::Message | BoundaryKind::Chunk => request.message_snapshot = None,
             BoundaryKind::Prompt => request.prompt_snapshot = None,
             BoundaryKind::ConditionedWindow => unreachable!(),
         }
