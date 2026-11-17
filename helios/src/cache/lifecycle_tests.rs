@@ -75,7 +75,7 @@ impl Fixture {
                                 direct_pins: node.direct_pins,
                                 pins: node.pins,
                                 accessed: node.accessed,
-                                chunk_boundary: node.chunk_boundary,
+                                branch_prefix: node.branch_prefix,
                             },
                         )
                     })

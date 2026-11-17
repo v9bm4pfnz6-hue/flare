@@ -144,8 +144,7 @@ fn shared_document_reuses_a_completed_prefill_chunk_within_the_snapshot_budget()
     }
 }
 
-#[test]
-fn earlier_short_prompts_do_not_displace_a_recent_shared_document_chunk() {
+fn scheduler_with_one_free_snapshot() -> RequestScheduler {
     let mut s = scheduler_with_concurrency(8, false, 64, 1);
     s.policy.message_checkpoints = MessageCheckpoints::Coalesced;
     for first_token in 700..707 {
@@ -154,12 +153,32 @@ fn earlier_short_prompts_do_not_displace_a_recent_shared_document_chunk() {
         let handle = s.admit(short).unwrap();
         finish(&mut s, handle);
     }
+    s
+}
+
+#[test]
+fn earlier_short_prompts_do_not_displace_a_recent_shared_document_chunk() {
+    let mut s = scheduler_with_one_free_snapshot();
     let document = spec(None, 1300, 8);
     let handle = s.admit(document.clone()).unwrap();
     finish(&mut s, handle);
     let mut next = document;
     next.prompt[1200..].fill(999);
     assert_eq!(s.plan_admission(&next).unwrap().resident_tokens(), 1024);
+}
+
+#[test]
+fn extending_a_cached_reference_keeps_it_for_the_next_different_suffix() {
+    let mut s = scheduler_with_one_free_snapshot();
+    let h = s.admit(spec(None, 1200, 1)).unwrap();
+    finish(&mut s, h);
+    let question = spec(None, 1204, 3);
+    let h = s.admit(question.clone()).unwrap();
+    assert_eq!(s.request(h).unwrap().reused_prompt_tokens(), 1200);
+    finish(&mut s, h);
+    let mut next = question;
+    next.prompt[1200..].fill(888);
+    assert_eq!(s.plan_admission(&next).unwrap().resident_tokens(), 1200);
 }
 
 fn finish(s: &mut RequestScheduler, h: RequestHandle) -> CheckpointId {

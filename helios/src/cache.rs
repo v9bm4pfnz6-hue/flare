@@ -65,7 +65,7 @@ pub struct Checkpoint {
     direct_pins: u64,
     pins: u64,
     accessed: u64,
-    chunk_boundary: bool,
+    branch_prefix: bool,
 }
 
 impl Checkpoint {
@@ -343,7 +343,7 @@ impl PrefixCheckpointCache {
             self.clock = tick;
             let existing = self.nodes.get_mut(&id).unwrap();
             existing.accessed = tick;
-            existing.chunk_boundary |= chunk_boundary;
+            existing.branch_prefix |= chunk_boundary;
             let ready = existing.ready;
             for ancestor in parent_chain {
                 let node = self.nodes.get_mut(&ancestor).unwrap();
@@ -371,7 +371,7 @@ impl PrefixCheckpointCache {
             direct_pins: 0,
             pins: 0,
             accessed: tick,
-            chunk_boundary,
+            branch_prefix: chunk_boundary,
         };
         self.next_id = next_id;
         self.clock = tick;
@@ -404,7 +404,11 @@ impl PrefixCheckpointCache {
                 .clock
                 .checked_add(1)
                 .ok_or("cache access clock exhausted")?;
-            self.nodes.get_mut(&id).unwrap().accessed = self.clock;
+            let node = self.nodes.get_mut(&id).unwrap();
+            node.accessed = self.clock;
+            // An appended suffix establishes that this endpoint is useful as
+            // a branch point, even if the original request only generated one token.
+            node.branch_prefix |= history.token_count() > node.prefix.consumed_tokens;
         }
         match selected {
             None => Ok(Lookup {
@@ -541,17 +545,21 @@ impl PrefixCheckpointCache {
     }
 
     /// A standalone, older prompt that costs fewer tokens to recompute can give
-    /// up its row before a document chunk. Otherwise allocating that document's
-    /// own terminal row may immediately discard its reusable interior state.
-    fn cheaper_leaf_than_chunk(&self, node: &Checkpoint) -> Option<CheckpointId> {
-        if !node.chunk_boundary {
+    /// up its row before a shared prefix. Otherwise the first extension's
+    /// terminal row may immediately discard the state that the next suffix needs.
+    fn cheaper_leaf_than_prefix(&self, node: &Checkpoint) -> Option<CheckpointId> {
+        if !node.branch_prefix {
             return None;
         }
         let start = node.parent.map_or(0, |id| self.nodes[&id].prefix.consumed_tokens);
         let saved = node.prefix.consumed_tokens - start;
-        self.nodes.values().filter(|leaf| leaf.ready && leaf.pins == 0 && leaf.child_count == 0
-            && leaf.parent.is_none() && leaf.accessed < node.accessed && leaf.prefix.consumed_tokens < saved)
-            .min_by_key(|leaf| (leaf.accessed, leaf.id)).map(|leaf| leaf.id)
+        self.nodes.values()
+            .filter(|leaf| {
+                leaf.ready && leaf.pins == 0 && leaf.child_count == 0 && leaf.parent.is_none()
+                    && leaf.accessed < node.accessed && leaf.prefix.consumed_tokens < saved
+            })
+            .min_by_key(|leaf| (leaf.accessed, leaf.id))
+            .map(|leaf| leaf.id)
     }
 
     /// Thin dense checkpoint chains before retiring endpoints under snapshot pressure.
@@ -580,7 +588,7 @@ impl PrefixCheckpointCache {
                                 node.id,
                             )
                         })
-                        .map(|(node, _)| self.cheaper_leaf_than_chunk(node).unwrap_or(node.id))
+                        .map(|(node, _)| self.cheaper_leaf_than_prefix(node).unwrap_or(node.id))
                 })
                 .flatten();
             let candidate = interior.or_else(|| {
