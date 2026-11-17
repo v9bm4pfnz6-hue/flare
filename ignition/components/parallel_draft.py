@@ -210,10 +210,16 @@ class PreparedParallelDraftRound:
             self._prepare_vocabulary_parallel()
             return
         args = (o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows)
-        target = None if self.proposal_only else PreparedSpeculativeDistributions(
-            self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
-            workspace=self.sampling_scratch.get("target")
-        )
+        target = None
+        if not self.proposal_only:
+            logits = self.decoder.scratch.logits.view(b, w, -1)
+            # For one lane the reachable rows are one contiguous prefix of
+            # the full-width buffers. Verification masks the remaining rows
+            # with its existing token limits, preserving its RNG reservation.
+            if b == 1 and self.generate_proposals:
+                logits = logits[:, :self.target_token_capacity]
+            target = PreparedSpeculativeDistributions(logits, *args, self.drafts,
+                workspace=self.sampling_scratch["target"])
         head = getattr(getattr(o.weights, "draft", None), "markov_head", None)
         from .markov_sampling import RowScaledFP8MarkovWeight
 
@@ -226,6 +232,10 @@ class PreparedParallelDraftRound:
                  or isinstance(head, RowScaledFP8MarkovWeight)))
         if fuse_markov and getattr(o, "draft_temperature", 1.) != 1.:
             raise ValueError("draft temperature requires bounded proposal sampling")
+        # Each live lane uses one packed target row for its pending token. Even
+        # with a single live lane it cannot offer more than P - 1 draft tokens.
+        # The whole-block broadcaster consumes every column as one payload.
+        proposal_width = w if getattr(o, "block_proposal_broadcast", False) else min(w, self.target_token_capacity)
         proposals = tuple(
             PreparedDraftDistribution(
                 self.logits,
@@ -238,7 +248,7 @@ class PreparedParallelDraftRound:
                 workspace=self.sampling_scratch.get("proposal"),
                 draft_temperature=getattr(o, "draft_temperature", 1.),
             )
-            for i in range(w - 1 if self.generate_proposals and not fuse_markov else 0)
+            for i in range(proposal_width - 1 if self.generate_proposals and not fuse_markov else 0)
         )
         if target is not None:
             target.prepare()
@@ -291,11 +301,11 @@ class PreparedParallelDraftRound:
         verify = verifier(
             self.probabilities,
             self.drafts,
-            target.probabilities,
+            self.sampling_scratch["target"]["probabilities"],
             *args,
             rng=o.rng,
             draft_valid=self.valid,
-            target_valid=target.valid,
+            target_valid=self.sampling_scratch["target"]["valid"],
             token_limits=o.inputs.query_lengths[:b],
             workspace=self.sampling_scratch.get("verify"),
         )
@@ -449,6 +459,8 @@ class PreparedParallelDraftRound:
 
     def commit_draft_rng(self, drafts=None):
         o, b, w = self.owner, self.batch, self.width
+        # Keep the captured width's draw reservation even when the packed
+        # target cannot consume the tail, so the next round starts identically.
         drafts = w - 1 if drafts is None else drafts
         slots = o.inputs.row_slot_ids[:b].long()
         slot_ids = torch.arange(o.requests.capacity, device=slots.device)

@@ -540,11 +540,13 @@ def test_native_two_rounds_preserve_frames_lengths_and_terminal_state():
 
 
 @torch.no_grad()
-def test_compiled_parallel_draft_ragged_target_matches_rectangle_state():
+@pytest.mark.parametrize(("batch", "packed"), [(2, 3), (1, 2)])
+def test_compiled_parallel_draft_ragged_target_matches_rectangle_state(batch, packed):
     f = _fixture(3)
     o = f.owner
-    o.inputs.live_rows.fill_(2)
-    o.inputs.query_lengths.copy_(torch.tensor([2, 1, 0, 0], dtype=torch.int32, device="cuda"))
+    lengths = [2] + [1] * (batch - 1)
+    o.inputs.live_rows.fill_(batch)
+    o.inputs.query_lengths.copy_(torch.tensor(lengths + [0] * (4 - batch), dtype=torch.int32, device="cuda"))
     o.pool.backing = torch.empty(1, device="cuda")
     o.pool.last_hidden = torch.zeros((16, 4), device="cuda")
     o.weights.config = SimpleNamespace(draft=SimpleNamespace(noise_token=0), text=dict(hidden_size=4))
@@ -572,11 +574,13 @@ def test_compiled_parallel_draft_ragged_target_matches_rectangle_state():
             o.offset, o.generation, o.pool.last_hidden, o.completion.records)]
 
     expected = None
-    for capacity in (8, 3):
+    for capacity in (batch * 4, packed):
         buffers = GraphBufferPool(o.pool.backing.device, chunk_bytes=1 << 20)
-        operation = PreparedParallelDraftRound(o, 2, 4, f"test.parallel{capacity}",
+        operation = PreparedParallelDraftRound(o, batch, 4, f"test.parallel{capacity}",
             target_token_capacity=capacity, buffers=buffers.cursor())
         operation.prepare()
+        assert len(operation.operations[1]) == min(4, capacity) - 1
+        assert operation.operations[0].logits.shape[1] == (min(4, capacity) if batch == 1 else 4)
         compiled = compile_forward(operation)
         restore()
         graph = torch.cuda.CUDAGraph()
@@ -586,26 +590,30 @@ def test_compiled_parallel_draft_ragged_target_matches_rectangle_state():
         torch.cuda.synchronize()
         allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
         try:
+            if batch == 1 and capacity < 4:
+                operation.sampling_scratch["target"]["probabilities"][:, capacity:].fill_(torch.nan)
+                operation.sampling_scratch["target"]["valid"][:, capacity:].fill_(False)
             graph.replay()
             torch.cuda.synchronize()
             assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
             assert operation.metadata.token_ids.numel() == capacity
-            assert operation.decoder.scratch.hidden.shape == (8, 4)
-            assert operation.operations[-1].emitted_count.tolist() == [2, 1]
+            assert operation.decoder.scratch.hidden.shape == (batch * 4, 4)
+            assert operation.operations[-1].emitted_count.tolist() == lengths
             actual = snapshot()
             if expected is None:
                 expected = actual
             else:
                 for left, right in zip(actual, expected, strict=True):
                     assert torch.equal(left, right), (left.shape, left.dtype)
-            if capacity == 3:
+            if capacity == packed:
                 restore()
-                o.inputs.query_lengths.copy_(torch.tensor([3, 1, 0, 0], dtype=torch.int32, device="cuda"))
+                o.inputs.query_lengths[0] = 3
                 graph.replay()
                 torch.cuda.synchronize()
                 assert operation.operations[-1].emitted_count.eq(0).all()
-                assert f.state.status[[3, 0]].eq(3).all()
-                assert f.state.error_code[[3, 0]].eq(32).all()
+                active_slots = o.inputs.row_slot_ids[:batch].long()
+                assert f.state.status[active_slots].eq(3).all()
+                assert f.state.error_code[active_slots].eq(32).all()
                 for name, value in initial_state.items():
                     if name not in ("status", "error_code"):
                         assert torch.equal(getattr(f.state, name), value), name
