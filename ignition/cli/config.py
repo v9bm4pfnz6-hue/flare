@@ -130,9 +130,9 @@ class Configuration:
             if key == "autotune_effort" and value not in AUTOTUNE_EFFORTS:
                 raise UsageError(f"{path}: autotune_effort must be one of {', '.join(AUTOTUNE_EFFORTS)}")
             if key == "prefill_reduction" and value not in ("fp32-owner-packet", "bf16-gather", "bf16-first-hop",
-                                                            "bf16-direct", "fp24-ring", "mxfp16-ring", "tree-2+2+2+2+1"):
+                                                            "bf16-direct", "fp32-side-pipeline", "fp32-side-ordered", "fp24-ring", "mxfp16-ring", "tree-2+2+2+2+1"):
                 raise UsageError(f"{path}: prefill_reduction must be fp32-owner-packet, bf16-gather, bf16-first-hop, "
-                                 "bf16-direct, fp24-ring, mxfp16-ring or tree-2+2+2+2+1")
+                                 "bf16-direct, fp32-side-pipeline, fp32-side-ordered, fp24-ring, mxfp16-ring or tree-2+2+2+2+1")
             if key == "prefill_gather" and value not in ("kernel", "ring"):
                 raise UsageError(f"{path}: prefill_gather must be kernel or ring")
             if key == "vision_layout" and value not in ("replicated", "attention-reduction", "reduction"):

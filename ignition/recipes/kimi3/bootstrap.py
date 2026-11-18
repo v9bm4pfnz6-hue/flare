@@ -152,9 +152,9 @@ class PreparationConfig:
 
     def __post_init__(self):
         if self.prefill_reduction not in ("fp32-owner-packet", "bf16-gather", "bf16-first-hop",
-                                          "bf16-direct", "fp24-ring", "mxfp16-ring", "tree-2+2+2+2+1"):
+                                          "bf16-direct", "fp32-side-pipeline", "fp32-side-ordered", "fp24-ring", "mxfp16-ring", "tree-2+2+2+2+1"):
             raise ValueError(
-                "prefill reduction must be fp32-owner-packet, bf16-gather, bf16-first-hop, bf16-direct, fp24-ring, mxfp16-ring or tree-2+2+2+2+1"
+                "prefill reduction must be fp32-owner-packet, bf16-gather, bf16-first-hop, bf16-direct, fp32-side-pipeline, fp32-side-ordered, fp24-ring, mxfp16-ring or tree-2+2+2+2+1"
             )
         if self.prefill_gather not in ("kernel", "ring"):
             raise ValueError("prefill gather must be kernel or ring")
@@ -192,12 +192,16 @@ class PreparationConfig:
                 raise ValueError("Kimi context_parallel_size must be a positive divisor of the GPU count")
             if not self.context_parallel and dcp != 1:
                 raise ValueError("context_parallel_size cannot exceed 1 when context_parallel is False")
+        if self.prefill_reduction in ("fp32-side-pipeline", "fp32-side-ordered") and self.prefill_context_parallel_size != 9:
+            raise ValueError("side prefill requires the nine-rank Kimi DSA layout")
         if type(self.prefill_context_parallel_size) is not int or self.prefill_context_parallel_size not in (1, 9):
             raise ValueError("Kimi DSA prefill group size must be 1 or 9")
         if self.prefill_context_parallel_size == 9 and (
                 len(self.devices) != 9 or self.dcp_world != 3 or self.prefill_chunk_size != 4608
-                or not self.stream_overlap or self.prefill_gather != "ring" or self.prefill_reduction != "bf16-direct"):
+                or not self.stream_overlap or self.prefill_gather != "ring" or self.prefill_reduction not in ("bf16-direct", "fp32-side-pipeline", "fp32-side-ordered")):
             raise ValueError("nine-way DSA prefill requires TP9/DCP3 and the dual-wave 4608-row ring graph")
+        if self.prefill_reduction.startswith("fp32-side-") and self.compile_decoder:
+            raise ValueError("side prefill uses per-rank native capture; pass --no-compile")
         request_capacity(self.max_active)
         if self.drafting:
             if not self.speculative_widths or not set(self.speculative_widths) <= set(range(1, 9)):
@@ -364,7 +368,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
             ipc=package_storage.peer_storage, wire_mode="",
             bf16_gather=config.prefill_reduction in ("bf16-gather", "bf16-first-hop"),
             bf16_first_hop=config.prefill_reduction == "bf16-first-hop",
-            bf16_direct=config.prefill_reduction == "bf16-direct",
+            bf16_direct=config.prefill_reduction in ("bf16-direct", "fp32-side-pipeline", "fp32-side-ordered"),
             fp24_ring=config.prefill_reduction == "fp24-ring",
             mxfp16_ring=config.prefill_reduction == "mxfp16-ring",
             tree=(config.prefill_reduction.removeprefix("tree-")
@@ -417,7 +421,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
         norm_stats_collective = (create_all_gather_runtime(group, device,
             max_rows=max(1, -(-config.prefill_chunk_size // 32)), columns=64 * shard.world_size,
             ipc=package_storage.peer_storage)
-            if dma_prefill and config.prefill_reduction in ("bf16-direct", "fp24-ring", "mxfp16-ring") and shard.world_size > 1
+            if dma_prefill and config.prefill_reduction in ("bf16-direct", "fp32-side-pipeline", "fp32-side-ordered", "fp24-ring", "mxfp16-ring") and shard.world_size > 1
             else None)
         vision_collectives = {}
         if config.vision and not weights.vision.reduction and weights.vision.shard.world_size > 1:
@@ -492,8 +496,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
                 dcp_group=dcp_group)
             if config.prefill_context_parallel_size == 9:
                 from .pcp_prefill import HeadPackets
+                side_mode = {"fp32-side-pipeline": "grouped", "fp32-side-ordered": "ordered"}.get(config.prefill_reduction)
                 context = replace(context, pcp_packets=HeadPackets(group, device, rows=config.prefill_chunk_size,
-                                  ipc=package_storage.peer_storage))
+                                  ipc=package_storage.peer_storage, side_mode=side_mode))
             from ignition.components.weights import OutputPartitionedBF16Weight
             if any(isinstance(layer["attention"].get("index_query"), OutputPartitionedBF16Weight)
                    for layer in weights.layers):
@@ -525,6 +530,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
             # Unchanged operations reuse the deployed tuning namespace. The PCP-specific operations
             # have distinct shape/operation keys, while host prefix records use the new model identity.
             identity = hashlib.sha256((identity + ":prefill-context-parallel=9").encode()).hexdigest()
+            if config.prefill_reduction.startswith("fp32-side-"):
+                identity = hashlib.sha256((identity + ":" + config.prefill_reduction).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, collective_tuning=config.collective_tuning, collective_ladder=config.collective_ladder, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -857,6 +864,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
             None if speculation is None else speculation.sampling_buffers.chunks, arena.tensor, metadata,
                                            *(() if context is None else (context.slab, context.index_slab)),
                                            *(() if context is None or context.pcp_packets is None else (context.pcp_packets.staging,)),
+                                           *(() if context is None or context.pcp_packets is None or context.pcp_packets.side is None else (context.pcp_packets.side.staging,)),
                                            *(() if context is None or context.index_exchange is None else
                                              (context.index_exchange.staging,)),
                                            *(() if not patches else (vision_storage, vision_state.arena)),

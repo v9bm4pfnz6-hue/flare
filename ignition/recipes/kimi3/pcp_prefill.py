@@ -61,8 +61,15 @@ def pcp_scratch_views(query, absorbed, selection_table, owned_rows):
 class HeadPackets(SharedPeerRows):
     """One receive segment per sender. The stream-ordered ready gather joins device DMA nodes."""
 
-    def __init__(self, group, device, *, rows, ipc):
-        super().__init__(group, device, rows=rows, row_bytes=11 * 128 * 2, ipc=ipc)
+    def __init__(self, group, device, *, rows, ipc, side_mode=None):
+        super().__init__(group, device, rows=rows + (2 if side_mode else 0), row_bytes=11 * 128 * 2, ipc=ipc)
+        self.side = None
+        if side_mode:
+            from types import SimpleNamespace
+            tail = self.staging[rows:]
+            self.staging = self.staging[:rows]
+            self.side = SimpleNamespace(world=self.world, staging=tail, ready=self.ready, ordered=side_mode=="ordered",
+                                        peers=[p+self.staging.nbytes for p in self.peers])
         self.global_rows = rows
         self.handle = next(_HANDLES)
         _PACKETS[self.handle] = self

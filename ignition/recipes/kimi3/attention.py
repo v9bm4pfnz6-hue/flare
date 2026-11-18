@@ -324,6 +324,9 @@ class PreparedMLA:
             project_query()
 
     def run_sparse_out_half(self, wave: int):
+        return self.out_halves[wave](self.sparse_output_features(wave))
+
+    def sparse_output_features(self, wave: int):
         sl = slice(0, self.half) if wave == 0 else slice(self.half, 2 * self.half)
         if self.pcp is None:
             self.sparse.prefill.attend_range(sl.start, sl.stop)
@@ -332,7 +335,7 @@ class PreparedMLA:
             self.pcp.attend_and_return(wave)
         if self.gated:
             sigmoid_gate(self.expanded[sl], self.gate[sl])
-        return self.out_halves[wave](self.expanded[sl])
+        return self.expanded[sl]
 
     def run_out_half(self, wave: int):
         sl = slice(0, self.half) if wave == 0 else slice(self.half, 2 * self.half)

@@ -157,7 +157,7 @@ def format_gpus(indices) -> str:
     return ",".join(map(str, indices))
 
 
-PREFILL_REDUCTIONS = ("fp32-owner-packet", "bf16-gather", "bf16-first-hop", "bf16-direct", "fp24-ring", "mxfp16-ring", "tree-2+2+2+2+1")
+PREFILL_REDUCTIONS = ("fp32-owner-packet", "bf16-gather", "bf16-first-hop", "bf16-direct", "fp32-side-pipeline", "fp32-side-ordered", "fp24-ring", "mxfp16-ring", "tree-2+2+2+2+1")
 
 
 def validate_prefill_reduction(value):
@@ -304,13 +304,15 @@ class Plan:
     prefill_graph_capacities: tuple[int, ...] | None = None
 
     def __post_init__(self):
+        if self.prefill_reduction in ("fp32-side-pipeline", "fp32-side-ordered") and self.prefill_context_parallel_size != 9:
+            raise UsageError("side prefill requires the nine-rank Kimi DSA layout")
         if type(self.prefill_context_parallel_size) is not int or self.prefill_context_parallel_size not in (1, 9):
             raise UsageError("--prefill-context-parallel-size must be 1 or 9")
         if self.prefill_context_parallel_size == 9 and (
                 self.recipe.name != "kimi31" or self.world_size != 9 or self.effective_context_parallel_size != 3
                 or self.prefill_chunk != 4608 or not self.stream_overlap
-                or self.prefill_gather != "ring" or self.prefill_reduction != "bf16-direct"):
-            raise UsageError("nine-way Kimi K3.1 DSA prefill requires TP9/DCP3, a 4608-row chunk, stream overlap, ring gather and bf16-direct reduction")
+                or self.prefill_gather != "ring" or self.prefill_reduction not in ("bf16-direct", "fp32-side-pipeline", "fp32-side-ordered")):
+            raise UsageError("nine-way Kimi K3.1 DSA prefill requires TP9/DCP3, a 4608-row chunk, stream overlap, ring gather and bf16-direct or fp32-side reduction")
         if self.context_parallel_size is not None:
             dcp = self.context_parallel_size
             if type(dcp) is not int or dcp < 1:

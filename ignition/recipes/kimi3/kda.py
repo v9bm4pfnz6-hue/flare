@@ -156,6 +156,9 @@ class PreparedKDA:
         return self.half_projections[wave]['output'](self.gated[sl])
 
     def __call__(self, source):
+        return self.projections["output"](self.pre_output(source))
+
+    def pre_output(self, source):
         p = self.projections
         p["input"](source)
         self.forget.copy_(self.forget_source)
@@ -166,7 +169,7 @@ class PreparedKDA:
             fused = self.fused
         if fused is not None:
             _record_fused(self.fused_reads, self.gated, *self.records, self.state.convolution, self.handle)
-            return p["output"](self.gated)
+            return self.gated
         short_conv.run(self.convolution)
         if self.records is not None:
             _record(self.reads, self.gated, *self.records, self.handle)
@@ -175,4 +178,4 @@ class PreparedKDA:
         else:
             kda_prefill.run(self.recurrence, **self.options)
             self.norm()
-        return p["output"](self.gated)
+        return self.gated

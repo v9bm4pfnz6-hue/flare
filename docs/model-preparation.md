@@ -1032,6 +1032,17 @@ capacities, KDA layers and decode paths use their existing partitions.
 Selecting a newly exported package selects the prefill layout. Its cache
 identity distinguishes the all-head graph from the head-sharded graph.
 
+For the same native full-chunk layout, `--prefill-reduction fp32-side-pipeline`
+publishes 64-row projection tiles, reduces BF16 originals with FP32 partials
+over the 5|4 PCIe tree, and runs the post-attention residual on its row owners.
+Three-rank groups transiently import the original dense weight shards for
+MoE input projections. Their FP32 router logits and BF16 latent and shared
+columns return to the original TP owners. `fp32-side-ordered` retains the
+reference ring addition order across the two switch sides. Both modes use
+native capture with `--no-compile`, and reuse the existing prefill ring arena.
+The first dense layer, shorter graph capacities and decode use their existing
+execution. Each preparation mode has its own cache identity.
+
 Target and draft latent records use per-tensor FP8 E4M3 storage, matching the
 per-tensor FP8 path in the model's published serving implementation. Index
 keys carry independent FP32 power-of-two scales. Index pages, target latent

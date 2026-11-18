@@ -23,7 +23,7 @@ from .attention import PreparedMLA
 from .kda import PreparedKDA
 from .pointwise import rms_norm_columns, situ
 from .projections import prepare_projection
-from .residual import ADD, REPLACE, ResidualStream
+from .residual import ADD, KEEP, REPLACE, ResidualStream
 from .routing import (
     MAX_ROWS as ROUTE_ROWS,
     PreparedDecodeExpertReduceNorm,
@@ -563,6 +563,12 @@ class PreparedDecoder:
             self.comm_stream_handle = self.comm_priority_stream.cuda_stream
             self.comp_stream_handle = workspace.auxiliary_stream.cuda_stream
             self.dual_layers = []
+        self.owned_prefill = None
+        if (self.dual_wave and context is not None and context.pcp_packets is not None
+                and context.pcp_packets.side is not None and tokens == context.pcp_packets.global_rows):
+            from .owner_prefill import PreparedOwnedPrefill
+            self.owned_prefill = PreparedOwnedPrefill(weights, self.dual_mlp_in, context, runtime,
+                session=session, coordinator=coordinator, name=name, ordered=context.pcp_packets.side.ordered)
         for index, w in enumerate(weights.layers):
             prefix = f"{name}.layer{index}"
             kind = config.layers[index]
@@ -873,6 +879,17 @@ class PreparedDecoder:
             out_p0, out_p1 = attention[2:] if kind == 'kda' else attention.out_pads
             if not mix_a_done:
                 on_comp(lambda w=w, index=index, da=delta_a, md=mode: res_a.mix(da, md, **attn_mix_kwargs(index, w, 0)))
+            if self.owned_prefill is not None and mlp_spec[0] == "moe":
+                if not mix_b_done:
+                    on_comp(lambda w=w, index=index, db=delta_b, md=mode:
+                            res_b.mix(db, md, **attn_mix_kwargs(index, w, 1)))
+                _, moe_a, moe_b, mlp_a, mlp_b = mlp_spec
+                self.owned_prefill.layer(w, attention, kind, moe_a, moe_b, attn_in, out_p0, out_p1,
+                    mlp_a, mlp_b, tot_a, tot_b, res_a, res_b, REPLACE if boundary else ADD,
+                    committed + boundary, eps, overlap, on_comp)
+                delta_a, delta_b, mode = res_a.prefix, res_b.prefix, KEEP
+                mix_a_done = mix_b_done = kda_a_done = False
+                continue
             if kind == 'kda':
                 kda_a, kda_b = attention[:2]
                 if not kda_a_done:
@@ -930,7 +947,7 @@ class PreparedDecoder:
                 nw, nkind, nattn = self.dual_layers[next_idx][:3]
                 def pre_next_a(nw=nw, nkind=nkind, nattn=nattn, next_idx=next_idx):
                     res_a.mix(tot_a, ADD, **attn_mix_kwargs(next_idx, nw, 0))
-                    if nkind == 'kda':
+                    if nkind == 'kda' and self.owned_prefill is None:
                         nattn[0](attn_in[:half])
                 overlap(
                     lambda mlp_red_b=mlp_red_b, mlp_p1=mlp_p1: mlp_red_b(mlp_p1),
@@ -938,7 +955,7 @@ class PreparedDecoder:
                 )
                 delta_a, delta_b, mode = tot_a, tot_b, ADD
                 mix_a_done = True
-                kda_a_done = nkind == 'kda'
+                kda_a_done = nkind == 'kda' and self.owned_prefill is None
                 mix_b_done = False
                 continue
 
