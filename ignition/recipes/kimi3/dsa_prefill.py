@@ -152,7 +152,7 @@ class PreparedGatheredDSA:
 
     def __init__(self, weights, residual, key_input, head_weights, query, output, slots,
                  metadata, cache, index_cache, *, context, session, coordinator, name,
-                 workspace, buffers, latent, peers, index_peers, eps, gather_ring=None):
+                 workspace, buffers, latent, peers, index_peers, eps, gather_ring=None, pcp_owner_rows=False):
         if (metadata.starts.numel() != 1 or latent is None or peers is None or index_peers is None
                 or context.slab is None or context.index_slab is None or context.selections is None):
             raise ValueError("query-sharded sparse prefill requires one request and shared index/latent context")
@@ -200,6 +200,7 @@ class PreparedGatheredDSA:
 
         ring_nbytes = total_local_rows * 2048 * 4
         self.ring_gather = None
+        self.owned_selected = None
         if (gather_ring is not None and world > 1 and world == getattr(gather_ring, 'world_size', world)
                 and ring_nbytes % 16 == 0 and RING_GATHER_MIN_BYTES <= ring_nbytes <= gather_ring.gather_capacity):
             self.ring_gather = PreparedRingGather((total_local_rows, 2048), torch.int32, runtime=gather_ring,
@@ -269,7 +270,9 @@ class PreparedGatheredDSA:
             index_caps = dsa_indexer.Caps(device=device, num_q_heads=32, max_q_rows=self.local_rows,
                 max_page_table_width=n_idx_pages, topk=2048, mode="decode")
             if self.ring_gather is not None:
-                own = self.ring_gather.slots[world - 1]
+                if pcp_owner_rows:
+                    self.owned_selected = zeros((total_local_rows, 2048), torch.int32)
+                own = self.ring_gather.slots[world - 1] if self.owned_selected is None else self.owned_selected
                 self.slice_selectors = tuple(
                     PreparedSparseIndexer(
                         self.owned_q_fp8[s * self.local_rows : (s + 1) * self.local_rows],

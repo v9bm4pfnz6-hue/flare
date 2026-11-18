@@ -1023,6 +1023,15 @@ top-k before attending to its selected local records. Partial attention outputs
 combine using their log-sum-exp. Sparse prefill processes query slices with
 bounded selection scratch.
 
+For the single-host TP9/DCP3 layout, `--prefill-context-parallel-size 9` prepares
+the 4,608-row sparse-attention graph with all 96 heads on each token owner. Use
+`--context-parallel-size 3 --prefill-chunk-size 4608 --prefill-gather ring
+--prefill-reduction bf16-direct` with stream overlap. The query owners return
+128-dimensional BF16 value expansions to the TP heads. The other prefill
+capacities, KDA layers and decode paths use their existing partitions.
+Selecting a newly exported package selects the prefill layout. Its cache
+identity distinguishes the all-head graph from the head-sharded graph.
+
 Target and draft latent records use per-tensor FP8 E4M3 storage, matching the
 per-tensor FP8 path in the model's published serving implementation. Index
 keys carry independent FP32 power-of-two scales. Index pages, target latent

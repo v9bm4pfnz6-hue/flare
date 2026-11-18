@@ -32,7 +32,7 @@ class PreparedMLA:
     def __init__(self, weights, source, metadata, cache, *, mode, session, name, workspace, buffers, latents=None,
                  coordinator=None, context=None, peers=None, allocator=None, index_cache=None, index_peers=None,
                  eps=1e-6, rotary=None, gated=True, partial_budget_bytes=None, selection=None, gather_ring=None,
-                 dual_wave=False, out_pad_rows=0, prefill_slots=None):
+                 dual_wave=False, out_pad_rows=0, prefill_slots=None, pcp_weights=None):
         tokens, hidden = source.shape
         heads = weights["key"].shape[0]
         device = source.device
@@ -151,6 +151,9 @@ class PreparedMLA:
                 max_partial_rows=partial_budget_bytes // (heads * world * (512 + 1) * 4))
         scale = 192 ** -.5
         self.sparse = None
+        self.pcp = None
+        pcp_enabled = (self.dual_wave and pcp_weights is not None and context is not None
+                       and context.pcp_packets is not None and tokens == context.pcp_packets.global_rows)
         if index_cache is not None:
             from .dsa import PreparedDSA
 
@@ -160,7 +163,12 @@ class PreparedMLA:
                 metadata, cache, index_cache, context=context, session=session, coordinator=coordinator,
                 name=name, workspace=workspace, buffers=buffers.setdefault("selection", {}), allocator=allocator, eps=eps,
                 mode=mode, latent=self.latent, peers=peers, index_peers=index_peers, selection=selection,
-                gather_ring=gather_ring)
+                gather_ring=gather_ring, pcp_owner_rows=pcp_enabled)
+            if pcp_enabled:
+                from .pcp_prefill import PreparedPcpAttention
+                self.pcp = PreparedPcpAttention(self, pcp_weights, context, buffers=buffers.setdefault("pcp", {}),
+                                                session=session, coordinator=coordinator,
+                                                name=name + ".pcp9", workspace=workspace)
         elif world == 1:
             # Every rank holds every record: attend with this rank's heads; b12x quantizes the BF16 query.
             self.lengths = torch.zeros_like(metadata.lengths)
@@ -295,6 +303,8 @@ class PreparedMLA:
                 self.slots.copy_(shards.token_slots(m.positions, m.token_page_table))
             write_records(self.latent, self.slots, self.cache.view(-1, RECORD_BYTES))
             self.sparse.prefill.select_only()
+            if self.pcp is not None:
+                self.pcp.take_rows()
 
         def run_query_absorb():
             p['q_b'](self.query_norm)
@@ -303,18 +313,23 @@ class PreparedMLA:
             self.absorb(self.query[:, :, :128].transpose(0, 1))
             self.absorbed[:, :, 512:].copy_(self.query[:, :, 128:])
 
+        select_positions = self.sparse.prefill.gather_and_filter if self.pcp is None else self.pcp.sort_selection
+        project_query = run_query_absorb if self.pcp is None else self.pcp.project_query
         if overlap_fn is not None and on_comp_fn is not None:
             on_comp_fn(run_select_prep)
-            overlap_fn(self.sparse.prefill.gather_and_filter, run_query_absorb)
+            overlap_fn(select_positions, project_query)
         else:
             run_select_prep()
-            self.sparse.prefill.gather_and_filter()
-            run_query_absorb()
+            select_positions()
+            project_query()
 
     def run_sparse_out_half(self, wave: int):
         sl = slice(0, self.half) if wave == 0 else slice(self.half, 2 * self.half)
-        self.sparse.prefill.attend_range(sl.start, sl.stop)
-        self.expand_halves[wave](self.attended[sl].transpose(0, 1))
+        if self.pcp is None:
+            self.sparse.prefill.attend_range(sl.start, sl.stop)
+            self.expand_halves[wave](self.attended[sl].transpose(0, 1))
+        else:
+            self.pcp.attend_and_return(wave)
         if self.gated:
             sigmoid_gate(self.expanded[sl], self.gate[sl])
         return self.out_halves[wave](self.expanded[sl])

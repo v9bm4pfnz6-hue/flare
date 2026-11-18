@@ -266,6 +266,7 @@ class Plan:
     # Ranks shard each page's context when the recipe declares context-parallel page costs.
     context_parallel: bool = True
     context_parallel_size: int | None = None
+    prefill_context_parallel_size: int = 1
     # Captured graphs run independent branches on an auxiliary stream when the recipe declares
     # stream overlap; otherwise every branch runs serially on the main stream.
     stream_overlap: bool = True
@@ -303,6 +304,13 @@ class Plan:
     prefill_graph_capacities: tuple[int, ...] | None = None
 
     def __post_init__(self):
+        if type(self.prefill_context_parallel_size) is not int or self.prefill_context_parallel_size not in (1, 9):
+            raise UsageError("--prefill-context-parallel-size must be 1 or 9")
+        if self.prefill_context_parallel_size == 9 and (
+                self.recipe.name != "kimi31" or self.world_size != 9 or self.effective_context_parallel_size != 3
+                or self.prefill_chunk != 4608 or not self.stream_overlap
+                or self.prefill_gather != "ring" or self.prefill_reduction != "bf16-direct"):
+            raise UsageError("nine-way Kimi K3.1 DSA prefill requires TP9/DCP3, a 4608-row chunk, stream overlap, ring gather and bf16-direct reduction")
         if self.context_parallel_size is not None:
             dcp = self.context_parallel_size
             if type(dcp) is not int or dcp < 1:
@@ -519,6 +527,7 @@ class Plan:
                                          else list(self.prefill_graph_capacities)),
             "roce_ring": self.roce_ring, "roce_chain": self.roce_chain, "context_parallel": self.context_parallel,
             **({} if self.context_parallel_size is None else {"context_parallel_size": self.context_parallel_size}),
+            **({} if self.prefill_context_parallel_size == 1 else {"prefill_context_parallel_size": self.prefill_context_parallel_size}),
             "stream_overlap": self.stream_overlap,
             "mixed_prefill": self.mixed_prefill,
             "prompt_logprobs": self.prompt_logprobs,
@@ -573,7 +582,8 @@ class Plan:
 def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, concurrency: int, reserve_bytes: int,
         speculation: Speculation | None, prefill_chunk: int | None = None,
         prefill_graph_capacities: tuple[int, ...] | None = None,
-        context_parallel: bool = True, context_parallel_size: int | None = None, stream_overlap: bool = True, cache_states: int | None = None,
+        context_parallel: bool = True, context_parallel_size: int | None = None, prefill_context_parallel_size: int = 1,
+        stream_overlap: bool = True, cache_states: int | None = None,
         mixed_prefill: bool = False, prompt_logprobs: bool = False,
         expert_scale_compression: str | None = None, roce_ring: bool = False,
         roce_chain: bool = False,
@@ -627,12 +637,20 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, concur
         except ValueError as error:
             raise UsageError(f"--speculative-graph-budget: {error}") from error
     costs = recipe.costs(len(gpus), speculation, checkpoint)
+    pcp_weights = pcp_workspace = 0
+    if prefill_context_parallel_size == 9:
+        # The prefill owner keeps all query and KV expansion weights alongside its decode shard.
+        query_elements = 96 * 192 * 1536
+        query_bytes = query_elements * 33 // 32 if online_mxfp8 else 2 * query_elements
+        pcp_weights = 24 * (query_bytes + 96 * 256 * 512 * 2)
+        pcp_workspace = (64 << 20)  # compact latent input, expanded output and two BF16 packet buffers
     plan = Plan(recipe, checkpoint, gpus, concurrency, recipe.prefill_chunk if prefill_chunk is None else prefill_chunk,
                 speculation, 0, 0, 0, reserve_bytes,
                 recipe.weights_bytes(checkpoint, len(gpus), speculation, expert_scale_compression,
-                                     online_mxfp8=online_mxfp8), costs.graph_bytes,
+                                     online_mxfp8=online_mxfp8) + pcp_weights, costs.graph_bytes + pcp_workspace,
                 context_parallel=context_parallel and (context_parallel_size != 1) and costs.page_tokens is not None,
                 context_parallel_size=None if context_parallel_size == 1 else context_parallel_size,
+                prefill_context_parallel_size=prefill_context_parallel_size,
                 stream_overlap=stream_overlap and recipe.stream_overlap, mixed_prefill=mixed_prefill, prompt_logprobs=prompt_logprobs,
                 expert_scale_compression=expert_scale_compression, roce_ring=roce_ring, roce_chain=roce_chain,
                 mla_compute_mode=mla_compute_mode, prefill_reduction=prefill_reduction,
@@ -694,7 +712,8 @@ def host_shape_error(roce_ring: bool, roce_chain: bool, hosts: int | None) -> st
 def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, selected: tuple[int, ...] | None,
          concurrency: int, reserve_bytes: int, speculation: Speculation | None,
          prefill_chunk: int | None = None, prefill_graph_capacities: tuple[int, ...] | None = None,
-         context_parallel: bool = True, context_parallel_size: int | None = None, stream_overlap: bool = True,
+         context_parallel: bool = True, context_parallel_size: int | None = None, prefill_context_parallel_size: int = 1,
+        stream_overlap: bool = True,
          cache_states: int | None = None, mixed_prefill: bool = False, prompt_logprobs: bool = False,
          expert_scale_compression: str | None = None, roce_ring: bool = False, roce_chain: bool = False,
          image_concurrency: int | None = None, online_mxfp8: bool = False,
@@ -730,6 +749,10 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, selec
         raise UsageError(f"--prefill-chunk-size for {checkpoint.alias} must be a multiple of 64"
                          f" from 64 through {recipe.context:,}")
     world_sizes = recipe.tensor_parallel
+    if prefill_context_parallel_size == 9:
+        if recipe.name != "kimi31" or 9 not in world_sizes:
+            raise UsageError("nine-way DSA prefill requires the nine-rank Kimi K3.1 recipe")
+        world_sizes = (9,)
     validate_vision_layout(vision_layout)
     if vision_layout != "replicated":
         # The reduction layouts prepare exactly nine ranks. Evaluating only that candidate keeps
@@ -771,7 +794,8 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, selec
     def fitted(group, *, concurrency=concurrency, reserve_bytes=reserve_bytes, speculation=speculation):
         return fit(recipe, checkpoint, group, concurrency=concurrency, reserve_bytes=reserve_bytes,
                    speculation=speculation, prefill_chunk=chunk, prefill_graph_capacities=prefill_graph_capacities,
-                   context_parallel=context_parallel, context_parallel_size=context_parallel_size, stream_overlap=stream_overlap, cache_states=cache_states,
+                   context_parallel=context_parallel, context_parallel_size=context_parallel_size, stream_overlap=stream_overlap,
+                   prefill_context_parallel_size=prefill_context_parallel_size, cache_states=cache_states,
                    mixed_prefill=mixed_prefill, prompt_logprobs=prompt_logprobs,
                    expert_scale_compression=expert_scale_compression, roce_ring=roce_ring, roce_chain=roce_chain,
                    image_concurrency=None if image_concurrency is None else min(image_concurrency, concurrency),

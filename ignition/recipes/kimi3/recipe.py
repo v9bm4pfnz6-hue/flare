@@ -60,6 +60,7 @@ def prepare_variant(snapshot, plan, *, bootstrap, draft_repository, draft_revisi
         retain_graphs=retain_graphs, kernel_cache=kernel_cache, online_mxfp8=plan.online_mxfp8,
         stream_overlap=plan.stream_overlap, context_parallel=plan.context_parallel,
         context_parallel_size=getattr(plan, "context_parallel_size", None),
+        prefill_context_parallel_size=getattr(plan, "prefill_context_parallel_size", 1),
         prefill_reduction=getattr(plan, "prefill_reduction", "fp32-owner-packet"),
         prefill_gather=getattr(plan, "prefill_gather", "kernel"),
         vision_layout=getattr(plan, "vision_layout", "replicated"),

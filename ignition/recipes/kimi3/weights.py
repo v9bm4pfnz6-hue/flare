@@ -33,11 +33,12 @@ class ModelWeights:
     allocated_bytes: int
     vision: object = None
     draft: object = None
+    pcp_attention: dict | None = None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None, online_mxfp8=False,
              peers=None, vision=True, vision_layout="replicated", draft_head_quantization=None,
-             index_partitioning=False, weight_storage=None):
+             index_partitioning=False, weight_storage=None, pcp_storage=None):
         """``peers``, a host's Gloo group and peer storage, reads column-sharded projections once per host.
 
         ``draft_checkpoint`` loads the declared sliding-window or full-context MLA DSpark model.
@@ -57,8 +58,18 @@ class ModelWeights:
             head = pack(loader.linear("language_model.lm_head",
                                       rows=shard.padded_partition(config.vocabulary, alignment=64)))
             layers = []
+            pcp_attention = {} if pcp_storage is not None else None
             for index in range(len(config.layers)):
                 layer = loader.load_layer(index)
+                if pcp_storage is not None and config.layers[index] == "dsa":
+                    prefix = f"{PREFIX}.layers.{index}.self_attn"
+                    query = loader.linear(prefix + ".q_b_proj")
+                    kv = loader.linear(prefix + ".kv_b_proj").view(96, 256, 512)
+                    pcp_attention[index] = pcp_storage.tree({
+                        "q_b": quantize_bf16_linear_as_mxfp8(query, retain_scale_rows=False) if online_mxfp8 else query,
+                        "key": kv[:, :128].contiguous(), "value": kv[:, 128:].transpose(1, 2).contiguous(),
+                    })
+                    del query, kv
                 # Expert owners contain prepared layouts and handles. Only the
                 # dense numeric weights are repacked, one layer at a time.
                 layers.append({key: value if key in ("experts", "expert_trellis") else pack(value)
@@ -97,8 +108,10 @@ class ModelWeights:
                                       online_mxfp8=online_mxfp8, **extra))
         if weight_storage is not None:
             weight_storage.freeze()
+        if pcp_storage is not None:
+            pcp_storage.freeze()
         return cls(config, shard, embedding, norm, head, output_res_score, tuple(layers),
-                   loader.scale_scratch, torch.cuda.memory_allocated(device) - before, vision=vision, draft=draft)
+                   loader.scale_scratch, torch.cuda.memory_allocated(device) - before, vision=vision, draft=draft, pcp_attention=pcp_attention)
 
 
 class KimiWeightLoader(DirectWeightLoader):

@@ -601,7 +601,8 @@ class PreparedDecoder:
                                 selection=self.selection, coordinator=coordinator,
                                 latents=next((r for r in latent_runtimes if source.shape[0] <= r.max_batch_size),
                                              latent_runtimes[-1] if latent_runtimes else None),
-                                gather_ring=active_gather_ring, dual_wave=True, out_pad_rows=pad_r, prefill_slots=self.prefill_slots, **kwargs)
+                                gather_ring=active_gather_ring, dual_wave=True, out_pad_rows=pad_r, prefill_slots=self.prefill_slots,
+                                pcp_weights=(weights.pcp_attention.get(index) if weights.pcp_attention else None), **kwargs)
                     out_p0, out_p1 = attention.out_pads
                 attn_red_a = copy_engine_reduction(out_p0, tot_w0, runtime=runtime,
                     coordinator=coordinator, session=session, name=prefix + '.attn_reduce.w0', **reduction_args)

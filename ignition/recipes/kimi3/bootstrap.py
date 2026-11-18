@@ -146,6 +146,7 @@ class PreparationConfig:
     # Ranks share each page's context (decode context parallel over every rank or a subgroup, KV interleave 1).
     context_parallel: bool = True
     context_parallel_size: int | None = None
+    prefill_context_parallel_size: int = 1
     # The MoonViT encoder and its graphs prepare beside the text model unless the plan serves text only.
     vision: bool = True
 
@@ -191,6 +192,12 @@ class PreparationConfig:
                 raise ValueError("Kimi context_parallel_size must be a positive divisor of the GPU count")
             if not self.context_parallel and dcp != 1:
                 raise ValueError("context_parallel_size cannot exceed 1 when context_parallel is False")
+        if type(self.prefill_context_parallel_size) is not int or self.prefill_context_parallel_size not in (1, 9):
+            raise ValueError("Kimi DSA prefill group size must be 1 or 9")
+        if self.prefill_context_parallel_size == 9 and (
+                len(self.devices) != 9 or self.dcp_world != 3 or self.prefill_chunk_size != 4608
+                or not self.stream_overlap or self.prefill_gather != "ring" or self.prefill_reduction != "bf16-direct"):
+            raise ValueError("nine-way DSA prefill requires TP9/DCP3 and the dual-wave 4608-row ring graph")
         request_capacity(self.max_active)
         if self.drafting:
             if not self.speculative_widths or not set(self.speculative_widths) <= set(range(1, 9)):
@@ -300,7 +307,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
                                     vision=config.vision, vision_layout=config.vision_layout,
                                     draft_head_quantization=config.draft_head_quantization,
                                     index_partitioning=(config.dcp_world > 1 and config.dcp_world == shard.world_size),
-                                    weight_storage=package_storage.packed_weights())
+                                    weight_storage=package_storage.packed_weights(),
+                                    pcp_storage=(package_storage.packed_weights() if config.prefill_context_parallel_size == 9 else None))
         if weights.config.model_type == "kimi_k31":
             from ignition.recipes.kimi31.recipe import RECIPE
         del manifest
@@ -482,6 +490,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
                     columns=2 * TOPK * shard.world_size, ipc=package_storage.peer_storage)
                     if sparse and sub_dcp else None),
                 dcp_group=dcp_group)
+            if config.prefill_context_parallel_size == 9:
+                from .pcp_prefill import HeadPackets
+                context = replace(context, pcp_packets=HeadPackets(group, device, rows=config.prefill_chunk_size,
+                                  ipc=package_storage.peer_storage))
             from ignition.components.weights import OutputPartitionedBF16Weight
             if any(isinstance(layer["attention"].get("index_query"), OutputPartitionedBF16Weight)
                    for layer in weights.layers):
@@ -508,10 +520,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
             # prepared with one must not share a tuning namespace or host prefix tier with another.
             **({} if config.vision_layout == "replicated" else {"vision_layout": config.vision_layout}),
             "contract": "kimi3.graph-inputs.v1"}, sort_keys=True).encode()).hexdigest()
+        tuning_identity = identity
+        if config.prefill_context_parallel_size == 9:
+            # Unchanged operations reuse the deployed tuning namespace. The PCP-specific operations
+            # have distinct shape/operation keys, while host prefix records use the new model identity.
+            identity = hashlib.sha256((identity + ":prefill-context-parallel=9").encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, collective_tuning=config.collective_tuning, collective_ladder=config.collective_ladder, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
-            device=device, checkpoint=identity,
+            device=device, checkpoint=tuning_identity,
             workload_schema="kimi3", numerical_policy="default", coordinator=coordinator,
             headroom_bytes=config.headroom_bytes, benchmark_storage=package_storage)
         session.__enter__()
@@ -824,17 +841,22 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
                       speculative_graph_budget=config.speculative_graph_budget)
     draft_disposable = [] if speculation is None else [speculation.draft_scratch.scratch_tensors(), speculation.context_buffers,
         speculation.kda_records.corrections, speculation.kda_records.keys_and_gates]
-    return PreparedModel(rebuild_weights=declare_weights(weights, components=('embedding', 'norm', 'head', 'output_res_score', 'vision', 'draft')), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
+    components = ('embedding', 'norm', 'head', 'output_res_score', 'vision', 'draft')
+    if weights.pcp_attention:
+        components += ('pcp_attention',)
+    return PreparedModel(rebuild_weights=declare_weights(weights, components=components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         close_resources=(*(() if scoring is None else (scoring,)),
                          *(() if prefill_collective is None else (prefill_collective,)),
                          *(() if vision_reduction is None else (vision_reduction,)),
+                         *(() if context is None or context.pcp_packets is None else (context.pcp_packets,)),
                          *(() if context is None or context.index_exchange is None else
                            (context.index_exchange, context.paired_queries))),
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
                            *storage_ranges([prefill_storage, decode_storage, graph_buffers.chunks,
             None if speculation is None else speculation.sampling_buffers.chunks, arena.tensor, metadata,
                                            *(() if context is None else (context.slab, context.index_slab)),
+                                           *(() if context is None or context.pcp_packets is None else (context.pcp_packets.staging,)),
                                            *(() if context is None or context.index_exchange is None else
                                              (context.index_exchange.staging,)),
                                            *(() if not patches else (vision_storage, vision_state.arena)),

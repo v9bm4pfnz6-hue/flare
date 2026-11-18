@@ -261,6 +261,8 @@ def _preparation_arguments(running, *, model_default="defaults.model"):
     advanced.add_argument("--no-context-parallel", action="store_true",
                           help="keep each rank's attention context whole instead of sharding it across"
                                " tensor-parallel ranks; fewer cached tokens (default: the recipe's)")
+    advanced.add_argument("--prefill-context-parallel-size", type=int, choices=(1, 9), metavar="N",
+                          help="Kimi K3.1 full-head DSA query ranks for the 4608-row prefill graph (default: 1)")
     advanced.add_argument("--context-parallel-size", type=int, metavar="N",
                           help="decode context-parallel subgroup size dividing the tensor-parallel world"
                                " (e.g. 3 on TP9; default: full tensor-parallel world)")

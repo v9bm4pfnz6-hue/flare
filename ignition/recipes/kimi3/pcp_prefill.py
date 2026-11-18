@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Compute whole-head sparse MLA on nine strided query owners, then return the expanded TP heads."""
+
+import itertools
+
+import torch
+import triton
+import triton.language as tl
+from b12x.attention import dense_mla
+
+from ignition.components.collectives import PreparedAllGather
+from ignition.components.dense_mla import PreparedDenseMLA
+from ignition.components.linear import BatchedUnquantizedProjection
+from ignition.components.peer_rows import SharedPeerRows
+
+from .dcp import RECORD_BYTES, _launch
+from .dsa_prefill import _filter_sort_selected, _quantize_prefill_queries
+from .projections import prepare_projection
+
+
+@triton.jit
+def _owner_inputs(Norm, Positions, Rank, LocalNorm, LocalPositions, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    local = tl.program_id(0).to(tl.int64)
+    row = local * 9 + tl.load(Rank).to(tl.int64)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    values = tl.load(Norm + row * WIDTH + col, mask=col < WIDTH, other=0.)
+    tl.store(LocalNorm + local * WIDTH + col, values, mask=col < WIDTH)
+    if tl.program_id(1) == 0:
+        tl.store(LocalPositions + local, tl.load(Positions + row))
+
+
+@triton.jit
+def _pack_heads(Expanded, Pack, first, half, ROWS: tl.constexpr, COLS: tl.constexpr, BLOCK: tl.constexpr):
+    dest = tl.program_id(0) // half
+    row = first + tl.program_id(0) % half
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    head_col = dest * COLS + col
+    value = tl.load(Expanded + row * (96 * 128) + head_col, mask=(col < COLS) & (head_col < 96 * 128), other=0.)
+    tl.store(Pack + (dest * ROWS + row) * COLS + col, value, mask=col < COLS)
+
+
+_HANDLES = itertools.count(1)
+_PACKETS = {}
+
+
+class HeadPackets(SharedPeerRows):
+    """One receive segment per sender. The stream-ordered ready gather joins device DMA nodes."""
+
+    def __init__(self, group, device, *, rows, ipc):
+        super().__init__(group, device, rows=rows, row_bytes=11 * 128 * 2, ipc=ipc)
+        self.global_rows = rows
+        self.handle = next(_HANDLES)
+        _PACKETS[self.handle] = self
+
+    def close(self):
+        super().close()
+        _PACKETS.pop(self.handle, None)
+
+
+@torch.library.custom_op("flare::kimi_pcp_packets", mutates_args=("local_receive",))
+def _send_packets(packed: torch.Tensor, local_receive: torch.Tensor, handle: int, wave: int) -> None:
+    channel = _PACKETS[handle]
+    world, rows, width = packed.shape
+    half = rows // 2
+    row_bytes = width * packed.element_size()
+    dst_offset = (channel.owner * rows + wave * half) * row_bytes
+    stream = torch.cuda.current_stream(packed.device).cuda_stream
+    for step in range(world):
+        dest = (channel.owner + step) % world
+        src_offset = (dest * rows + wave * half) * row_bytes
+        channel.ipc.cudaMemcpyAsync(channel.peers[dest] + dst_offset, packed.data_ptr() + src_offset,
+                                    half * row_bytes, stream)
+
+
+@_send_packets.register_fake
+def _fake_send_packets(packed, local_receive, handle, wave):
+    pass
+
+
+class PreparedPcpAttention:
+    def __init__(self, mla, weights, context, *, buffers, session, coordinator, name, workspace):
+        sparse = mla.sparse.prefill
+        self.rows, self.world, heads = sparse.total_local_rows, sparse.world, 96
+        self.channel = context.pcp_packets
+        if (self.world != 9 or self.rows * self.world != self.channel.global_rows
+                or sparse.partitioned or sparse.owned_selected is None
+                or not mla.can_split_sparse or mla.rotary is not None):
+            raise ValueError("Kimi PCP9 requires the full dual-wave 4608-row DSA graph and strided query ownership")
+        self.half = self.rows // 2
+        self.owner = context.tp_shards.owner
+        self.norm, self.positions = mla.query_norm, mla.metadata.positions
+        self.selected = sparse.owned_selected
+        self.physical, self.counts = sparse.all_physical[:self.rows], sparse.all_counts[:self.rows]
+        self.output = mla.expanded.view(self.rows, self.world, 11 * 128)
+        self.receive = self.channel.staging.view(torch.bfloat16).view(self.world, self.rows, 11 * 128)
+        device = self.norm.device
+
+        def auxiliary(key, shape, dtype):
+            if key not in buffers:
+                buffers[key] = torch.zeros(shape, dtype=dtype, device=device)
+            return buffers[key]
+
+        def compact(original, width):
+            # The head-sharded working buffers are inactive in this graph. Each covers 99 physical heads
+            # per group of nine query rows, while the row-sharded calculation needs only the 96 real heads.
+            count = self.rows * heads * width
+            return original.view(-1)[:count].view(self.rows, heads, width)
+
+        self.input = auxiliary("input", (self.rows, self.norm.shape[1]), self.norm.dtype)
+        self.local_positions = auxiliary("positions", (self.rows,), self.positions.dtype)
+        self.query = compact(mla.query, 192)
+        self.absorbed = compact(mla.absorbed, RECORD_BYTES)
+        self.encoded = compact(sparse.all_quantized, RECORD_BYTES)
+        self.attended = compact(mla.attended, 512)
+        self.expanded = auxiliary("expanded", (self.rows, heads, 128), torch.bfloat16)
+        self.packed = auxiliary("packets", (self.world, self.rows, 11 * 128), torch.bfloat16)
+        self.flag = auxiliary("flag", (1, 64), torch.bfloat16)
+        ready_output = auxiliary("ready", (1, self.world * 64), torch.bfloat16)
+        self.ready = PreparedAllGather(self.flag, ready_output, runtime=self.channel.ready, session=session,
+                                       coordinator=coordinator, name=name + ".head_packets_ready")
+        self.project = prepare_projection(self.input, weights["q_b"], self.query.view(self.rows, -1),
+                                          session=session, name=name + ".q_b", workspace=workspace)
+        self.absorb = BatchedUnquantizedProjection(self.query[:, :, :128].transpose(0, 1), weights["key"],
+            self.absorbed[:, :, :512].transpose(0, 1), major="n", session=session, name=name + ".absorb")
+        caps = dense_mla.Caps(device=device, mode="decode", q_dtype=self.encoded.dtype, kv_dtype=context.slab.dtype,
+            num_q_heads=heads, max_total_q=self.half, max_batch=self.half, page_size=1, max_cache_tokens=2048,
+            max_page_table_width=2048, num_cache_pages=context.slab.shape[0], use_cuda_graph=True,
+            partial_dtype=torch.float32, budget=dense_mla.Budget(max_splits=1))
+        self.attentions, self.expansions = [], []
+        starts = sparse.half_offsets[:self.half + 1]
+        for wave in range(2):
+            sl = slice(wave * self.half, (wave + 1) * self.half)
+            self.attentions.append(PreparedDenseMLA(self.encoded[sl], context.slab.view(-1, 1, RECORD_BYTES),
+                self.attended[sl], self.physical[sl], self.counts[sl], starts, caps=caps, scale=192**-.5,
+                session=session, name=f"{name}.sparse_attention.w{wave}", workspace=workspace))
+            self.expansions.append(BatchedUnquantizedProjection(self.attended[sl].transpose(0, 1), weights["value"],
+                self.expanded[sl].transpose(0, 1), major="n", session=session, name=f"{name}.expand.w{wave}"))
+
+    def take_rows(self):
+        width = self.norm.shape[1]
+        _launch(_owner_inputs, (self.rows, triton.cdiv(width, 512)),
+                (self.norm, self.positions, self.owner, self.input, self.local_positions),
+                WIDTH=width, BLOCK=512, num_warps=4)
+
+    def sort_selection(self):
+        _launch(_filter_sort_selected, (self.rows,),
+                (self.selected, self.physical, self.counts, self.local_positions, 0, 0, self.rows, self.rows),
+                FIRST_RANK=0, LOCAL_ROWS=16, RING=False, WORLD=9, TOPK=2048, num_warps=8)
+
+    def project_query(self):
+        self.project(self.input)
+        self.absorb(self.query[:, :, :128].transpose(0, 1))
+        self.absorbed[:, :, 512:].copy_(self.query[:, :, 128:])
+
+    def attend_and_return(self, wave):
+        first = wave * self.half
+        sl = slice(first, first + self.half)
+        width = 96 * RECORD_BYTES
+        source = self.absorbed.view(self.rows, width)
+        target = self.encoded.view(self.rows, width)[sl]
+        _launch(_quantize_prefill_queries, (self.half, triton.cdiv(width, 512)),
+                (source, target, first, self.half, source.stride(0), target.stride(0)),
+                TOTAL_COLS=width, BLOCK=512, num_warps=4)
+        self.attentions[wave]()
+        self.expansions[wave](self.attended[sl].transpose(0, 1))
+        cols = self.packed.shape[2]
+        _launch(_pack_heads, (self.world * self.half, triton.cdiv(cols, 512)),
+                (self.expanded, self.packed, first, self.half), ROWS=self.rows, COLS=cols, BLOCK=512, num_warps=4)
+        _send_packets(self.packed, self.receive, self.channel.handle, wave)
+        self.ready(self.flag)
+        self.output[sl].copy_(self.receive[:, sl].transpose(0, 1))
+        if wave == 1:
+            # All readers must finish before any rank reuses this channel for the next DSA layer.
+            self.ready(self.flag)

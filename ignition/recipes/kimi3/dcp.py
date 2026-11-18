@@ -312,6 +312,7 @@ class ContextParallel:
     paired_queries: object = None
     index_exchange: object = None
     tp_shards: ContextShards | None = None
+    pcp_packets: object = None
     prefill_selections: object = None
     dcp_group: object = None
     constants: dict = field(default_factory=dict, compare=False, repr=False)
