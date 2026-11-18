@@ -44,6 +44,20 @@ _HANDLES = itertools.count(1)
 _PACKETS = {}
 
 
+def pcp_scratch_views(query, absorbed, selection_table, owned_rows):
+    """Reuse buffers whose active elements and lifetimes are disjoint in the all-head graph."""
+    heads = 96
+    expanded = query.view(-1)[:owned_rows * heads * 128].view(owned_rows, heads, 128)
+    # TP9 allocates eleven physical heads per rank (99 across a group). The unused tail
+    # beyond the 96 real absorbed heads covers the entire normalized latent input.
+    start = owned_rows * heads * RECORD_BYTES
+    norm = absorbed.view(-1)[start:start + owned_rows * 1536].view(owned_rows, 1536)
+    # Only the leading owned_rows of the old TP selection table stay live as MLA indices.
+    packet_elements = 9 * owned_rows * 11 * 128
+    packets = selection_table[owned_rows:].view(torch.bfloat16).view(-1)[:packet_elements].view(9, owned_rows, 11 * 128)
+    return norm, expanded, packets
+
+
 class HeadPackets(SharedPeerRows):
     """One receive segment per sender. The stream-ordered ready gather joins device DMA nodes."""
 
@@ -107,14 +121,15 @@ class PreparedPcpAttention:
             count = self.rows * heads * width
             return original.view(-1)[:count].view(self.rows, heads, width)
 
-        self.input = auxiliary("input", (self.rows, self.norm.shape[1]), self.norm.dtype)
+        # The Q projection and tail copy finish before either value expansion starts. Both
+        # expansion waves may therefore overwrite the old Q projection's output.
+        self.input, self.expanded, self.packed = pcp_scratch_views(mla.query, mla.absorbed,
+                                                                  sparse.all_physical, self.rows)
         self.local_positions = auxiliary("positions", (self.rows,), self.positions.dtype)
         self.query = compact(mla.query, 192)
         self.absorbed = compact(mla.absorbed, RECORD_BYTES)
         self.encoded = compact(sparse.all_quantized, RECORD_BYTES)
         self.attended = compact(mla.attended, 512)
-        self.expanded = auxiliary("expanded", (self.rows, heads, 128), torch.bfloat16)
-        self.packed = auxiliary("packets", (self.world, self.rows, 11 * 128), torch.bfloat16)
         self.flag = auxiliary("flag", (1, 64), torch.bfloat16)
         ready_output = auxiliary("ready", (1, self.world * 64), torch.bfloat16)
         self.ready = PreparedAllGather(self.flag, ready_output, runtime=self.channel.ready, session=session,

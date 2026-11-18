@@ -18,10 +18,29 @@ def test_pcp_preserves_dcp_geometry_and_accounts_for_replicas():
     assert control.prefill_context_parallel_size == 1 and candidate.prefill_context_parallel_size == 9
     assert control.page_tokens == candidate.page_tokens == 384
     assert candidate.weights_bytes - control.weights_bytes == 24 * (96*192*1536*33//32 + 96*256*512*2)
-    assert candidate.graph_bytes - control.graph_bytes == 64 << 20
+    assert candidate.graph_bytes - control.graph_bytes == 32 << 20
     with pytest.raises(UsageError, match="TP9/DCP3"):
         planning.plan(RECIPE, checkpoint, cards, **dict(settings, context_parallel_size=9),
                       prefill_context_parallel_size=9)
+
+
+def test_compact_pcp_buffers_preserve_live_absorbed_queries_and_selected_indices():
+    import torch
+    from ignition.recipes.kimi3.pcp_prefill import pcp_scratch_views
+    owned = 4
+    query = torch.full((9*owned,11,192), 13, dtype=torch.bfloat16)
+    absorbed = torch.full((9*owned,11,576), 7, dtype=torch.bfloat16)
+    selected = torch.full((9*owned,2048), 91, dtype=torch.int32)
+    norm, expanded, packets = pcp_scratch_views(query,absorbed,selected,owned)
+    assert norm.shape==(owned,1536) and expanded.shape==(owned,96,128) and packets.shape==(9,owned,1408)
+    norm.fill_(23)
+    packets.fill_(29)
+    assert (absorbed.view(-1)[:owned*96*576]==7).all() and (selected[:owned]==91).all()
+    expanded.fill_(41)
+    assert (query.view(-1)[:expanded.numel()]==41).all()
+    assert query.untyped_storage().data_ptr()==expanded.untyped_storage().data_ptr()
+    assert absorbed.untyped_storage().data_ptr()==norm.untyped_storage().data_ptr()
+    assert selected.untyped_storage().data_ptr()==packets.untyped_storage().data_ptr()
 
 
 def test_pcp_owned_norm_positions_and_packet_padding():

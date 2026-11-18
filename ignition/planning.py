@@ -643,7 +643,7 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, concur
         query_elements = 96 * 192 * 1536
         query_bytes = query_elements * 33 // 32 if online_mxfp8 else 2 * query_elements
         pcp_weights = 24 * (query_bytes + 96 * 256 * 512 * 2)
-        pcp_workspace = (64 << 20)  # compact latent input, expanded output and two BF16 packet buffers
+        pcp_workspace = (32 << 20)  # receive staging, private owned selections and readiness exchange
     plan = Plan(recipe, checkpoint, gpus, concurrency, recipe.prefill_chunk if prefill_chunk is None else prefill_chunk,
                 speculation, 0, 0, 0, reserve_bytes,
                 recipe.weights_bytes(checkpoint, len(gpus), speculation, expert_scale_compression,
