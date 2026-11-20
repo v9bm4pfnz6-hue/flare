@@ -68,14 +68,14 @@ def _fake_all_reduce(source, output, handle):
     pass
 
 
-@torch.library.custom_op("flare::pcie_all_reduce_add", mutates_args=("output",))
-def _all_reduce_add(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor, handle: int) -> None:
+@torch.library.custom_op("flare::pcie_all_reduce_with_addend", mutates_args=("output",))
+def _all_reduce_with_addend(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor, handle: int) -> None:
     owner = _OWNERS[handle]
     owner._run_add(source, addend, output)
 
 
-@_all_reduce_add.register_fake
-def _fake_all_reduce_add(source, addend, output, handle):
+@_all_reduce_with_addend.register_fake
+def _fake_all_reduce_with_addend(source, addend, output, handle):
     pass
 
 
@@ -213,20 +213,32 @@ class PreparedAllReduce:
             self.plan = runtime.plan(source, out=output, **plan_options)
             group = runtime.exchange_group
             add_plan = None
+            oneshot_call = None
+            if getattr(self.plan.query, "surface", "") in ("OneshotAllReduce.all_reduce", "PCIeAllReduce.all_reduce"):
+                oneshot_call = self.plan.query.call
+            elif (getattr(self.plan.query, "operation", "") == "all_reduce"
+                    and hasattr(self.plan.query, "alternatives")):
+                for alt_name, alt_payload in self.plan.query.alternatives.items():
+                    if alt_name == "twoshot" or not hasattr(alt_payload, "get"):
+                        continue
+                    alt_call = alt_payload.get("call")
+                    if alt_call is not None and "stage_input" in alt_call and "eager_threads" in alt_call:
+                        oneshot_call = alt_call
+                        break
             if (support_addend and not startup_joint
                     and source.dtype in (torch.bfloat16, torch.float16)
-                    and getattr(self.plan.query, "surface", "") in ("OneshotAllReduce.all_reduce", "PCIeAllReduce.all_reduce")):
+                    and oneshot_call is not None):
                 from b12x._lib.compile_plan import attach_programs, load_programs
                 from b12x._lib.compile_pool import CompileJob
                 from .native_operator import native_plan
 
                 contract = _oneshot_add_contract()
                 add_q = _OneshotAddQuery(
-                    dtype=str(self.plan.query.call["dtype"]),
+                    dtype=str(oneshot_call["dtype"]),
                     world_size=int(runtime.world_size),
                     rank=int(runtime.rank),
-                    stage_input=bool(self.plan.query.call["stage_input"]),
-                    eager_threads=int(self.plan.query.call["eager_threads"]),
+                    stage_input=bool(oneshot_call["stage_input"]),
+                    eager_threads=int(oneshot_call["eager_threads"]),
                 )
                 payload = contract.encode_query(add_q)
 
@@ -268,7 +280,12 @@ class PreparedAllReduce:
                         bias = int(st.slot_bias) & 1 if dev_sel else 0
                         tr = call["transport"] if dev_sel else call["eager_transport"]
                         th = call["threads"] if dev_sel else call["eager_threads"]
-                        launcher = self._add_table[(tr, th, dev_sel, bias)]
+                        table = getattr(self, "_add_table", None)
+                        launcher = None if table is None else table.get((tr, th, dev_sel, bias))
+                        if launcher is None:
+                            inp.add_(addend)
+                            state.run_plain(inp, out)
+                            return
                         plan_obj = st.plain_graph_plans.get(ch._ext._plain_graph_plan_key(inp))
                         if plan_obj is None:
                             raise RuntimeError("oneshot graph resources were not bound during preparation")
@@ -326,7 +343,7 @@ class PreparedAllReduce:
             torch.add(source, addend, out=self.output)
             return self.output
         if self.supports_addend:
-            _all_reduce_add(source, addend, self.output, self.handle)
+            _all_reduce_with_addend(source, addend, self.output, self.handle)
             return self.output
         source.add_(addend)
         _all_reduce(source, self.output, self.handle)

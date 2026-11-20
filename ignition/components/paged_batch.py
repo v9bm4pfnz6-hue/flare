@@ -87,7 +87,29 @@ class Metadata:
 
     def set(self, starts, lengths, state_rows, pages, tokens, live_rows):
         rows, width = tokens.shape
-        offsets = torch.arange(self.token_ids.numel(), device=tokens.device)
+        n_tokens = self.token_ids.numel()
+        samples_per_row = self.sample_indices.numel() // rows
+        if (tokens.device.type == "cuda" and rows <= 16 and n_tokens <= 128
+                and tokens.is_contiguous() and starts.is_contiguous() and lengths.is_contiguous()
+                and state_rows.is_contiguous()):
+            import triton
+            from .speculative_triton import _copy_token_page_table_kernel, _metadata_set_kernel
+
+            torch.library.wrap_triton(_metadata_set_kernel)[(1,)](
+                starts, lengths, state_rows, tokens.reshape(-1), live_rows,
+                self.query_start_loc, self.lengths, self.starts, self.state_rows, self.live_counts,
+                self.requests, self.positions, self.token_ids, self.sample_indices,
+                ROWS=rows, TOKENS=n_tokens, WIDTH=width, SAMPLES_PER_ROW=samples_per_row,
+                num_warps=1, enable_fp_fusion=False)
+            self.page_table.copy_(pages)
+            if rows > 1:
+                blocks = pages.shape[1]
+                torch.library.wrap_triton(_copy_token_page_table_kernel)[(n_tokens, triton.cdiv(blocks, 256))](
+                    self.page_table, self.requests, self.token_page_table,
+                    self.page_table.stride(0), self.token_page_table.stride(0),
+                    BLOCKS=blocks, BLOCK_B=256, num_warps=4)
+            return
+        offsets = torch.arange(n_tokens, device=tokens.device)
         ends = lengths.cumsum(0)
         begins = ends - lengths
         request = (offsets[:, None] >= ends[None, :]).sum(1).clamp(max=rows - 1)
@@ -107,9 +129,9 @@ class Metadata:
         self.positions.copy_(torch.where(live, starts[request] + column, -1))
         indices = (request * width + column).clamp(0, tokens.numel() - 1)
         self.token_ids.copy_(torch.where(live, tokens.reshape(-1)[indices], 0))
-        columns = torch.arange(self.sample_indices.numel() // rows, device=tokens.device)
+        columns = torch.arange(samples_per_row, device=tokens.device)
         self.sample_indices.copy_(
-            (begins[:, None] + columns).clamp(0, self.token_ids.numel() - 1).reshape(-1)
+            (begins[:, None] + columns).clamp(0, n_tokens - 1).reshape(-1)
         )
 
 
@@ -165,6 +187,22 @@ class PreparedBatch:
 
     def validate(self):
         b, r = self.inputs, self.requests
+        if (self.mode == "decode" and b.row_slot_ids.device.type == "cuda"
+                and self.rows <= 16 and r.capacity <= 64 and self.validate_prefill is None):
+            from .speculative_triton import _validate_decode_batch_kernel
+
+            torch.library.wrap_triton(_validate_decode_batch_kernel)[(1,)](
+                b.row_slot_ids, b.row_generations.view(torch.int64), b.live_rows, b.query_lengths,
+                b.page_tables, b.request_state_rows,
+                r.generation.view(torch.int64), r.consumed_tokens, r.status, r.pending_token,
+                self.pool.memory_capacity,
+                self.present, self.validation_input[0],
+                b.page_tables.stride(0), b.request_state_rows.stride(0), r.consumed_tokens.stride(0),
+                ROWS=self.rows, CAP=r.capacity, BLOCKS=b.page_tables.shape[1],
+                PAGE_TOKENS=self.page_tokens, VERIF_WIDTH=self.verification_width,
+                TARGET_TOKEN_CAP=self.target_token_capacity,
+                VOCAB=r.vocab_size, RUNNING=RUNNING, BLOCK_B=128, num_warps=4, enable_fp_fusion=False)
+            return self.validation_input
         slots = b.row_slot_ids[: self.rows].long()
         safe = slots.clamp(0, r.capacity - 1)
         resident = (self.row_ids < b.live_rows) & (slots >= 0) & (slots < r.capacity)
@@ -208,6 +246,31 @@ class PreparedBatch:
 
     def begin(self, totals):
         b, r, m, t = self.inputs, self.requests, self.metadata, self.token_state
+        if (self.mode == "decode" and b.row_slot_ids.device.type == "cuda"
+                and self.rows <= 16 and self.tokens <= 128 and r.capacity <= 64):
+            import triton
+            from .speculative_triton import (
+                _begin_apply_errors_kernel, _begin_copy_pages_kernel, _begin_decode_metadata_kernel,
+            )
+
+            torch.library.wrap_triton(_begin_apply_errors_kernel)[(1,)](
+                self.present, totals[0], r.status, r.error_code,
+                CAP=r.capacity, WORLD=self.shard.world_size, ERROR=ERROR,
+                num_warps=1, enable_fp_fusion=False)
+            t.gather()
+            torch.library.wrap_triton(_begin_decode_metadata_kernel)[(1,)](
+                t.active, b.row_slot_ids, b.live_rows, b.request_state_rows, t.positions, t.pending_tokens,
+                m.query_start_loc, m.lengths, m.starts, m.state_rows, m.live_counts, m.sample_indices,
+                m.requests, m.positions, m.token_ids,
+                b.request_state_rows.stride(0), ROWS=self.rows, TOKENS=self.tokens, CAP=r.capacity,
+                num_warps=1, enable_fp_fusion=False)
+            blocks = b.page_tables.shape[1]
+            torch.library.wrap_triton(_begin_copy_pages_kernel)[(triton.cdiv(blocks, 256),)](
+                t.active, b.row_slot_ids, b.page_tables, m.page_table, m.token_page_table, m.requests,
+                b.page_tables.stride(0), m.page_table.stride(0), m.token_page_table.stride(0),
+                ROWS=self.rows, TOKENS=self.tokens, CAP=r.capacity, BLOCKS=blocks, BLOCK_B=256,
+                COPY_TOK=self.rows > 1, num_warps=4)
+            return
         participants = totals[0, r.capacity : 2 * r.capacity]
         bad = self.present & (
             (totals[0, : r.capacity] > 0) | ((participants > 0) & (participants < self.shard.world_size))

@@ -117,6 +117,10 @@ class PreparedParallelDraftRound:
             session=o.session,
             name=name + ".validation",
         )
+        target_head_extra = ({"head_rows": tokens}
+                             if (b == 1 and generate_proposals and tokens < b * w
+                                 and getattr(o, "trim_target_head", False) and not self.vocabulary_parallel)
+                             else {})
         self.decoder = None if proposal_only else o.forwards.decoder(
             o.weights,
             o.tables,
@@ -129,6 +133,7 @@ class PreparedParallelDraftRound:
             workspace=o.workspace,
             **o.collectives,
             **({"vocabulary_parallel": True} if self.vocabulary_parallel else {}),
+            **target_head_extra,
         )
         self.context = None if proposal_only else o.forwards.context(
             o.weights,
@@ -141,6 +146,11 @@ class PreparedParallelDraftRound:
         )
         block = o.block_size
         self.draft_metadata = Metadata.allocate(b * block, b, blocks, device, samples=b * block)
+        draft_proposal_width = min(w, tokens) if (b == 1 and generate_proposals) else w
+        draft_head_extra = {}
+        if (w > 1 and generate_proposals and getattr(o, "trim_draft_head", False)
+                and not self.vocabulary_parallel and o.logit_offset + draft_proposal_width - 1 <= block):
+            draft_head_extra["head_row_slice"] = (o.logit_offset, o.logit_offset + draft_proposal_width - 1)
         self.draft = (
             None
             if w == 1 or not generate_proposals
@@ -154,6 +164,7 @@ class PreparedParallelDraftRound:
                 workspace=o.workspace,
                 **o.collectives,
                 **({"vocabulary_parallel": True} if self.vocabulary_parallel else {}),
+                **draft_head_extra,
             )
         )
         self.selector = getattr(self.draft, "selector", None)
@@ -180,6 +191,11 @@ class PreparedParallelDraftRound:
                                                   session=o.session, name=name + ".markov")
         self.shortlisted_selector = (self.selector if self.markov is None
             and isinstance(self.selector, PreparedCandidateSelector) else None)
+        self.shortlist_values = (
+            torch.empty((b, self.shortlisted_selector.top_k), dtype=torch.float32, device=device)
+            if self.shortlisted_selector is not None and self.shortlisted_selector.top_k <= DRAFT_CANDIDATES
+            else None
+        )
         self.before = torch.zeros(b, dtype=torch.int64, device=device)
         self.active = torch.zeros(b, dtype=torch.bool, device=device)
         self.candidates = torch.zeros((b, w), dtype=torch.int64, device=device)
@@ -198,6 +214,9 @@ class PreparedParallelDraftRound:
         self.seed, self.offset, self.base_offset, self.sampled = (
             torch.zeros_like(self.before) for _ in range(4)
         )
+        self._limits = torch.zeros(b, dtype=torch.int32, device=device)
+        self._states = torch.zeros(b, dtype=torch.int64, device=device)
+        self._draft_lengths = torch.zeros(b, dtype=torch.int32, device=device)
         self.operations = None
         self.proposal_block = None
         self.full_proposal = None
@@ -235,7 +254,8 @@ class PreparedParallelDraftRound:
         # Each live lane uses one packed target row for its pending token. Even
         # with a single live lane it cannot offer more than P - 1 draft tokens.
         # The whole-block broadcaster consumes every column as one payload.
-        proposal_width = w if getattr(o, "block_proposal_broadcast", False) else min(w, self.target_token_capacity)
+        proposal_width = min(w, self.target_token_capacity)
+        draft_head_offset = getattr(self.draft, "head_offset", 0)
         proposals = tuple(
             PreparedDraftDistribution(
                 self.logits,
@@ -254,13 +274,15 @@ class PreparedParallelDraftRound:
             target.prepare()
         for index, proposal in enumerate(proposals):
             bias = None if self.markov is None else getattr(self.markov, "logits", None)
+            pos_index = index + o.logit_offset - draft_head_offset
             if self.shortlisted_selector is not None and self.shortlisted_selector.top_k <= DRAFT_CANDIDATES:
-                proposal.bind_shortlist(self.shortlisted_selector.ids[:, index + o.logit_offset])
+                proposal.bind_shortlist(self.shortlisted_selector.ids[:, pos_index],
+                                        values=self.shortlist_values)
             elif (self.draft is not None and self.selector is None
                     and (self.markov is None or bias is not None)):
-                block = self.draft_inputs.shape[1]
-                proposal.bind_logits(self.draft.scratch.logits.view(b, block, -1)[:, index + o.logit_offset],
-                    bias)
+                per_lane = getattr(self.draft, "head_per_lane", self.draft_inputs.shape[1])
+                head_logits = getattr(self.draft, "head_logits", self.draft.scratch.logits)
+                proposal.bind_logits(head_logits.view(b, per_lane, -1)[:, pos_index], bias)
             proposal.prepare()
         if fuse_markov:
             from .markov_sampling import PreparedMarkovProposals, PreparedDraftTokenBroadcast
@@ -280,8 +302,8 @@ class PreparedParallelDraftRound:
                 name=self.name + ".proposal_tokens", buffers=self.buffers)
         broadcast_proposals = proposals
         if proposals and getattr(o, "block_proposal_broadcast", False):
-            if o.markov_runtime is not None or self.selector is not None:
-                raise ValueError("block proposal broadcast requires replicated Markov work without a selector")
+            if o.markov_runtime is not None or (self.selector is not None and self.shortlisted_selector is None):
+                raise ValueError("block proposal broadcast requires replicated Markov or candidate-selector work")
             runtime = getattr(o, "result_runtime", None)
             if runtime is None:
                 runtime = o.collectives["vocabulary_runtime"]
@@ -390,31 +412,54 @@ class PreparedParallelDraftRound:
         self.validator.begin(self.validation(self.validator.validate()))
         slots = o.inputs.row_slot_ids[:b].long()
         safe = slots.clamp(0, o.requests.capacity - 1)
-        self.active.copy_(self.validator.token_state.active.bool())
-        if allowed is not None:
-            self.active.logical_and_(allowed)
-        self.before.copy_(o.requests.consumed_tokens[safe])
-        limits = torch.where(self.active, o.inputs.query_lengths[:b], 0)
-        states = o.inputs.request_state_rows[safe, 0]
-        self.candidates[:, 0].copy_(o.requests.pending_token[safe])
-        self.base_offset.copy_(
-            torch.where(o.generation[safe] == o.requests.generation[safe], o.offset[safe], 0)
-        )
-        self.seed.copy_(o.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN)
+        block = self.draft_inputs.shape[1]
+        if o.inputs.row_slot_ids.device.type == "cuda" and b <= 16 and o.requests.capacity <= 64:
+            from .speculative_triton import _prepare_propose_inputs_kernel
+
+            torch.library.wrap_triton(_prepare_propose_inputs_kernel)[(1,)](
+                o.inputs.row_slot_ids, o.inputs.query_lengths, o.inputs.request_state_rows,
+                self.validator.token_state.active, self.active if allowed is None else allowed,
+                o.requests.consumed_tokens, o.requests.pending_token,
+                o.requests.generation.view(torch.int64), o.requests.seed.view(torch.int64),
+                o.generation.view(torch.int64), o.offset,
+                self.active, self.before, self._limits, self._states,
+                self.candidates, self.draft_inputs, self.base_offset, self.seed, self._draft_lengths,
+                o.inputs.request_state_rows.stride(0), self.candidates.stride(0), self.draft_inputs.stride(0),
+                o.requests.consumed_tokens.stride(0),
+                ROWS=b, CAP=o.requests.capacity, BLOCK_SIZE=block,
+                HAS_ALLOWED=allowed is not None, HAS_DRAFT=self.draft is not None,
+                RNG_DOMAIN=DRAFT_RNG_DOMAIN, num_warps=1, enable_fp_fusion=False)
+            limits, states = self._limits, self._states
+        else:
+            self.active.copy_(self.validator.token_state.active.bool())
+            if allowed is not None:
+                self.active.logical_and_(allowed)
+            self.before.copy_(o.requests.consumed_tokens[safe])
+            limits = torch.where(self.active, o.inputs.query_lengths[:b], 0)
+            states = o.inputs.request_state_rows[safe, 0]
+            self.candidates[:, 0].copy_(o.requests.pending_token[safe])
+            self.base_offset.copy_(
+                torch.where(o.generation[safe] == o.requests.generation[safe], o.offset[safe], 0)
+            )
+            self.seed.copy_(o.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN)
+            if self.draft is not None:
+                self.draft_inputs[:, 0].copy_(self.candidates[:, 0])
+                self._draft_lengths.copy_(self.active.int() * block)
         if self.draft is not None:
-            block = self.draft_inputs.shape[1]
-            self.draft_inputs[:, 0].copy_(self.candidates[:, 0])
             self.draft_metadata.set(
                 self.before,
-                self.active.int() * block,
+                self._draft_lengths,
                 states,
                 o.inputs.page_tables[safe],
                 self.draft_inputs,
                 o.inputs.live_rows,
             )
             self.draft()
+            draft_head_offset = getattr(self.draft, "head_offset", 0)
+            draft_per_lane = getattr(self.draft, "head_per_lane", block)
+            draft_head_logits = getattr(self.draft, "head_logits", self.draft.scratch.logits)
             if self.shortlisted_selector is not None:
-                self.shortlisted_selector.prepare_shortlists(self.draft.scratch.logits.view(b, block, -1))
+                self.shortlisted_selector.prepare_shortlists(draft_head_logits.view(b, draft_per_lane, -1))
             self.markov_token.copy_(torch.where(self.active, self.candidates[:, 0], 0))
             if self.full_proposal is not None:
                 self.full_proposal()
@@ -423,22 +468,25 @@ class PreparedParallelDraftRound:
                     self.sampled.copy_(self.drafts[:, -1])
                     self.markov_token.copy_(self.sampled)
             for i, proposal in enumerate(proposals):
-                if proposal.source_logits is not None:
+                pos_index = i + o.logit_offset - draft_head_offset
+                if proposal._shortlist_values is not None:
+                    self.shortlisted_selector.apply_shortlist_values(self.shortlist_values, self.markov_token, pos_index)
+                elif proposal.source_logits is not None:
                     if self.markov is not None:
                         self.markov()
                 elif self.shortlisted_selector is not None and self.markov is None:
                     # apply_shortlist fills self.logits[:, 0] with -inf and scatters pre-extracted unary + correction.
-                    self.shortlisted_selector.apply_shortlist(self.logits[:, 0], self.markov_token, i + o.logit_offset)
+                    self.shortlisted_selector.apply_shortlist(self.logits[:, 0], self.markov_token, pos_index)
                 else:
                     self.logits[:, 0].copy_(
-                        self.draft.scratch.logits.view(b, block, -1)[:, i + o.logit_offset].float()
+                        draft_head_logits.view(b, draft_per_lane, -1)[:, pos_index].float()
                     )
                     if self.markov is not None:
                         self.logits[:, 0].add_(self.markov())
                     if self.shortlisted_selector is not None:
-                        self.shortlisted_selector.apply_shortlist(self.logits[:, 0], self.markov_token, i + o.logit_offset)
+                        self.shortlisted_selector.apply_shortlist(self.logits[:, 0], self.markov_token, pos_index)
                     elif self.selector is not None:
-                        self.selector(self.logits[:, 0], self.markov_token, i + o.logit_offset)
+                        self.selector(self.logits[:, 0], self.markov_token, pos_index)
                 if observer is not None:
                     observer.record_embedding(i, self.markov.embedding)
                 self.offset.copy_(self.base_offset + 4 * i)
@@ -462,6 +510,14 @@ class PreparedParallelDraftRound:
         # Keep the captured width's draw reservation even when the packed
         # target cannot consume the tail, so the next round starts identically.
         drafts = w - 1 if drafts is None else drafts
+        if o.inputs.row_slot_ids.device.type == "cuda" and b <= 16 and o.requests.capacity <= 64:
+            from .speculative_triton import _commit_draft_rng_kernel
+
+            torch.library.wrap_triton(_commit_draft_rng_kernel)[(1,)](
+                o.inputs.row_slot_ids, self.active, self.base_offset,
+                o.requests.generation.view(torch.int64), o.offset, o.generation.view(torch.int64),
+                ROWS=b, CAP=o.requests.capacity, DRAFTS=drafts, num_warps=1, enable_fp_fusion=False)
+            return
         slots = o.inputs.row_slot_ids[:b].long()
         slot_ids = torch.arange(o.requests.capacity, device=slots.device)
         matches = self.active[None, :] & (slots[None, :] == slot_ids[:, None])

@@ -103,9 +103,75 @@ def _shortlist_candidates(Scores, Ids, Candidates, id_stride, V: tl.constexpr,
 
 
 @triton.jit
+def _shortlist_score_and_candidates(Ids, Values, Histogram, Candidates, Slots, Generations, LiveRows,
+                                    Generation, Status, TopK, Params, GrammarMask, GrammarEnabled,
+                                    Maximum, Valid, PackedTopK, PackedTopP, CandidateOut,
+                                    id_stride, val_stride, hist_stride, mask_stride, candidate_stride,
+                                    CAPACITY: tl.constexpr, BATCH: tl.constexpr, V: tl.constexpr,
+                                    PREFIX: tl.constexpr, SUPPORT: tl.constexpr, POOL: tl.constexpr,
+                                    K: tl.constexpr, DRAFT_TEMPERATURE: tl.constexpr, RUNNING: tl.constexpr):
+    row = tl.program_id(0)
+    safe = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
+    index = tl.arange(0, POOL)
+    in_support = index < SUPPORT
+    padding = index - SUPPORT
+    token = tl.load(Ids + row * id_stride + index, mask=in_support, other=0)
+    token = tl.where(in_support, token, padding)
+    present = in_support | ((padding >= 0) & (padding < K + SUPPORT) & (padding < V))
+    for entry in tl.static_range(SUPPORT):
+        support_id = tl.load(Ids + row * id_stride + entry)
+        present &= in_support | (token != support_id)
+    present &= (token >= 0) & (token < V)
+    score = tl.load(Values + row * val_stride + index, mask=in_support & present, other=-float("inf")).to(tl.float32)
+
+    temperature = tl.load(Params + safe * 6)
+    repetition = tl.load(Params + safe * 6 + 3)
+    presence = tl.load(Params + safe * 6 + 4)
+    frequency = tl.load(Params + safe * 6 + 5)
+    neutral = ((repetition == 1.) & (presence.to(tl.int32, bitcast=True) == 0)
+               & (frequency.to(tl.int32, bitcast=True) == 0))
+    if not neutral:
+        count = tl.load(Histogram + safe * hist_stride + token, mask=in_support & present, other=0)
+        for p_idx in tl.static_range(PREFIX):
+            draft = tl.load(Candidates + row * candidate_stride + p_idx)
+            count += ((token == draft) & (draft >= 0) & (draft < V)).to(tl.int32)
+        adjusted = tl.where(score > 0, tl.math.div_rn(score, repetition), score * repetition)
+        score = tl.where(count > 0, adjusted, score)
+        score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
+    score = tl.math.div_rn(score, tl.where(temperature > 0, temperature * DRAFT_TEMPERATURE, 1.))
+    if tl.load(GrammarEnabled + safe) != 0:
+        word = tl.load(GrammarMask + safe * mask_stride + token // 32, mask=in_support & present, other=0)
+        score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
+    score = tl.where(in_support & present, score, -float("inf"))
+
+    maximum = tl.max(score, 0)
+    live_rows = tl.load(LiveRows)
+    selected, slot, _ = _selected_row(Slots, Generations, Generation, live_rows, row, CAPACITY, BATCH)
+    sharing = 0
+    for other in tl.static_range(BATCH):
+        other_selected, other_slot, _ = _selected_row(Slots, Generations, Generation, live_rows, other, CAPACITY, BATCH)
+        sharing += (other_selected & (other_slot == slot)).to(tl.int32)
+    live = selected & (sharing <= 1) & (tl.load(Status + safe) == RUNNING)
+    prefix_valid = True
+    for p_idx in tl.static_range(PREFIX):
+        draft = tl.load(Candidates + row * candidate_stride + p_idx)
+        prefix_valid &= (draft >= 0) & (draft < V)
+    finite = (maximum == maximum) & (tl.abs(maximum) < float("inf"))
+    tl.store(Maximum + row, maximum)
+    tl.store(Valid + row, live & prefix_valid & finite)
+    top_k = tl.load(TopK + safe)
+    tl.store(PackedTopK + row, tl.where(top_k > 0, top_k, V))
+    tl.store(PackedTopP + row, tl.load(Params + safe * 6 + 1))
+
+    keys = (_orderable(score).to(tl.int64) << 32) | (2147483647 - token).to(tl.int64)
+    tl.store(CandidateOut + row * POOL + index, tl.where(present, keys, -9223372036854775808))
+
+
+@triton.jit
 def _select_and_sample(Candidates, Selected, Probabilities, Valid, TopK, TopP, Params, Slots, Seed,
                        Offset, Sampled, V: tl.constexpr, BLOCKS: tl.constexpr, POOL: tl.constexpr, K: tl.constexpr,
-                       SLOTS: tl.constexpr, SupportIds, SupportProbabilities, WRITE_SUPPORT: tl.constexpr):
+                       SLOTS: tl.constexpr, SupportIds, SupportProbabilities, WRITE_SUPPORT: tl.constexpr,
+                       SKIP_DENSE_PROBS: tl.constexpr = False):
     row = tl.program_id(0)
     index = tl.arange(0, POOL)
     pool = tl.load(Candidates + row * BLOCKS * K + index, index < BLOCKS * K, other=-9223372036854775808)
@@ -158,19 +224,29 @@ def _select_and_sample(Candidates, Selected, Probabilities, Valid, TopK, TopP, P
     sampled = tl.sum(tl.where(rank == chosen, tokens, 0), 0)
     sampled = tl.where(valid, sampled, 0)
 
-    tl.store(Probabilities + row * V + tokens, probabilities, kept & valid)
-    tl.store(Probabilities + row * V + sampled, 1., ~valid)
+    if not (WRITE_SUPPORT and SKIP_DENSE_PROBS):
+        tl.store(Probabilities + row * V + tokens, probabilities, kept & valid)
+        tl.store(Probabilities + row * V + sampled, 1., ~valid)
     tl.store(Valid + row, valid)
     tl.store(Sampled + row, sampled.to(tl.int64))
     if WRITE_SUPPORT:
-        # Keep the original Selected order and exact dense-q bits, including padding at token zero.
-        tl.debug_barrier()
-        local_keys = tl.load(Selected + row * K + rank)
-        support_ids = tl.where(local_keys != -9223372036854775808,
-                               2147483647 - (local_keys & 2147483647).to(tl.int32), 0)
-        support_probabilities = tl.load(Probabilities + row * V + support_ids)
-        tl.store(SupportIds + row * K + rank, tl.where(valid, support_ids, 0))
-        tl.store(SupportProbabilities + row * K + rank, tl.where(valid, support_probabilities, 1.))
+        if SKIP_DENSE_PROBS:
+            first_rank = tl.min(tl.where(kept, rank, K), 0)
+            first_token = tl.sum(tl.where(rank == first_rank, tokens, 0), 0)
+            first_prob = tl.sum(tl.where(rank == first_rank, probabilities, 0.), 0)
+            out_ids = tl.where(valid, tl.where(kept, tokens, first_token), 0)
+            out_probs = tl.where(valid, tl.where(kept, probabilities, first_prob), 1.)
+            tl.store(SupportIds + row * K + rank, out_ids)
+            tl.store(SupportProbabilities + row * K + rank, out_probs)
+        else:
+            # Keep the original Selected order and exact dense-q bits, including padding at token zero.
+            tl.debug_barrier()
+            local_keys = tl.load(Selected + row * K + rank)
+            support_ids = tl.where(local_keys != -9223372036854775808,
+                                   2147483647 - (local_keys & 2147483647).to(tl.int32), 0)
+            support_probabilities = tl.load(Probabilities + row * V + support_ids)
+            tl.store(SupportIds + row * K + rank, tl.where(valid, support_ids, 0))
+            tl.store(SupportProbabilities + row * K + rank, tl.where(valid, support_probabilities, 1.))
 
 
 @triton.jit
@@ -339,6 +415,7 @@ class PreparedDraftProposal:
         self._grids = ((rows, self.blocks, 1), (rows, 1, 1))
         self._kernels = None
         self._support = None
+        self._skip_dense_probs = False
 
     def bind_shortlist(self, ids, candidates):
         if self._kernels is not None:
@@ -356,7 +433,7 @@ class PreparedDraftProposal:
         self._shortlist_args = (self._block_args[0], ids, candidates, ids.stride(0),
                                vocab, ids.shape[1], 4 * DRAFT_CANDIDATES, DRAFT_CANDIDATES)
 
-    def bind_support(self, ids, probabilities):
+    def bind_support(self, ids, probabilities, *, skip_dense_probs=False):
         """Bind canonical broadcast payloads before graph capture, preserving candidate order."""
         shape = (self.selected.shape[0], DRAFT_CANDIDATES)
         for tensor, dtype in ((ids, torch.int64), (probabilities, torch.float32)):
@@ -364,6 +441,7 @@ class PreparedDraftProposal:
                     or not tensor.is_contiguous()):
                 raise ValueError("draft support requires contiguous Int64 IDs and FP32 probabilities")
         self._support = ids, probabilities
+        self._skip_dense_probs = bool(skip_dense_probs)
         if self._kernels is not None:
             self._kernels = self._kernels[:-1] + (self._prepare_select(),)
 
@@ -373,24 +451,28 @@ class PreparedDraftProposal:
         support = (self.selected, self._block_args[1]) if self._support is None else self._support
         return prepare_triton(_select_and_sample,
                               (self._candidate_source, *self._select_args, *self._candidate_geometry, *support), self._grids[1],
-                              WRITE_SUPPORT=self._support is not None, num_warps=4)
+                              WRITE_SUPPORT=self._support is not None,
+                              SKIP_DENSE_PROBS=self._skip_dense_probs, num_warps=4)
 
     def prepare(self, *, candidates_prepared=False):
         from ignition.preparation.triton import prepare_triton
 
-        if self._shortlist_args is not None:
+        if candidates_prepared:
+            self._kernels = (self._prepare_select(),)
+        elif self._shortlist_args is not None:
             self._kernels = (prepare_triton(_shortlist_candidates, self._shortlist_args,
                                            self._grids[1], num_warps=4), self._prepare_select())
         else:
-            self._kernels = (() if candidates_prepared else (
+            self._kernels = (
                 prepare_triton(_block_candidates, self._block_args, self._grids[0], num_warps=8),
-            )) + (self._prepare_select(),)
+                self._prepare_select(),
+            )
         self()
 
     def __call__(self):
         if self._kernels is None:
             raise RuntimeError("draft proposal prepare() must complete before capture")
-        if self._shortlist_args is not None:
+        if self._shortlist_args is not None and not (self._support is not None and self._skip_dense_probs):
             self._block_args[1].zero_()
         for kernel in self._kernels:
             kernel()
@@ -433,14 +515,20 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         self.sampled = sampled
         self.broadcast = None
         self.source_logits, self.source_bias = None, None
+        self._shortlist_ids, self._shortlist_values = None, None
         self._candidate_kernels = None
         self._restore_support = None
 
-    def bind_shortlist(self, ids):
+    def bind_shortlist(self, ids, values=None):
         """Bind unique IDs covering every logit other than negative infinity."""
         if self._prepared or self.source_logits is not None:
             raise RuntimeError("draft shortlist must be bound before preparation without bound logits")
         self.proposal.bind_shortlist(ids, self.shortlist_candidates)
+        if values is not None:
+            if (values.shape != ids.shape or values.dtype != torch.float32
+                    or values.device != ids.device or values.stride(-1) != 1):
+                raise ValueError("draft shortlist values require FP32 rows matching shortlist IDs")
+            self._shortlist_ids, self._shortlist_values = ids, values
 
     def bind_logits(self, logits, bias=None):
         """Read strided BF16/FP32 head rows and bias with FP32 addition, without staging logits."""
@@ -503,7 +591,21 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
                 self.packed_top_p, self.candidates.stride(0)), (batch, 1, 1), CAPACITY=state.capacity, BATCH=batch,
                 V=vocab, PREFIX=self.prefix_offset, BLOCKS=blocks, BLOCK_COUNT=triton.next_power_of_2(blocks),
                 RUNNING=RUNNING, num_warps=1))
-        if self.source_logits is not None:
+        if self._shortlist_values is not None:
+            ids, vals = self._shortlist_ids, self._shortlist_values
+            self._candidate_kernels = (
+                prepare_triton(_shortlist_score_and_candidates, (ids, vals, state.histogram, self.candidates,
+                    self.slots, self.generations, self.live_rows, state.generation, state.status, state.top_k,
+                    state.parameters, state.grammar_mask, state.grammar_enabled, self.maximum, self.valid,
+                    self.packed_top_k, self.packed_top_p, self.shortlist_candidates,
+                    ids.stride(0), vals.stride(0), state.histogram.stride(0), state.grammar_mask.stride(0),
+                    self.candidates.stride(0)), (batch, 1, 1),
+                    CAPACITY=state.capacity, BATCH=batch, V=vocab, PREFIX=self.prefix_offset,
+                    SUPPORT=ids.shape[1], POOL=4 * DRAFT_CANDIDATES, K=DRAFT_CANDIDATES,
+                    DRAFT_TEMPERATURE=self.draft_temperature, RUNNING=RUNNING,
+                    num_warps=4, enable_fp_fusion=False),
+            )
+        elif self.source_logits is not None:
             bias = self.source_logits if self.source_bias is None else self.source_bias
             self._candidate_kernels = (
                 prepare_triton(_draft_score_candidates, (self.source_logits, bias, state.histogram,
@@ -569,12 +671,13 @@ class PreparedDraftBlockBroadcast:
         from .collectives import PreparedBroadcast
 
         batch, depth = drafts.shape
-        if not proposals or len(proposals) != depth or any(p.broadcast is not None for p in proposals):
-            raise ValueError("block proposal broadcast requires an unbroadcast complete proposal chain")
+        count = len(proposals)
+        if not proposals or count > depth or any(p.broadcast is not None for p in proposals):
+            raise ValueError("block proposal broadcast requires an unbroadcast proposal chain within width")
         if (probabilities.shape[:2] != (batch, depth) or valid.shape != drafts.shape
                 or sampled.shape != (batch,)):
             raise ValueError("block proposal outputs must cover every request and draft position")
-        layout = self.broadcast_layout(batch, depth)
+        layout = self.broadcast_layout(batch, count)
         def allocate(shape, dtype):
             return (torch.zeros(shape, dtype=dtype, device=drafts.device) if buffers is None
                     else buffers.zeros(shape, dtype))
@@ -582,9 +685,11 @@ class PreparedDraftBlockBroadcast:
             allocate(*field) for field in layout.values())
         self.drafts, self.probabilities, self.output_valid = drafts, probabilities, valid
         self.output_sampled = sampled
-        self.positions = torch.arange(depth, device=drafts.device)
+        self.count = count
+        self.positions = torch.arange(count, device=drafts.device)
         for index, proposal in enumerate(proposals):
-            proposal.proposal.bind_support(self.support_ids[index], self.support_probabilities[index])
+            proposal.proposal.bind_support(self.support_ids[index], self.support_probabilities[index],
+                                           skip_dense_probs=proposal._shortlist_values is not None)
         self.broadcast = PreparedBroadcast(
             (self.support_ids, self.support_probabilities, self.sampled, self.valid),
             runtime=runtime, session=session, coordinator=coordinator, name=name, buffers=buffers)
@@ -595,12 +700,16 @@ class PreparedDraftBlockBroadcast:
 
     def finish(self, active, limits):
         self.broadcast()
-        self.drafts.copy_(self.sampled.T)
+        c = self.count
+        self.drafts[:, :c].copy_(self.sampled.T)
         self.output_sampled.copy_(self.sampled[-1])
-        self.output_valid.copy_(self.valid.T & active[:, None]
-                                & (self.positions[None, :] < limits[:, None] - 1))
-        # Local supports can differ at every position. Clear the complete retained
-        # rows before restoring root q; padding repeats token zero with identical bits.
-        self.probabilities.zero_()
-        self.probabilities.scatter_(2, self.support_ids.permute(1, 0, 2),
-                                   self.support_probabilities.permute(1, 0, 2))
+        self.output_valid[:, :c].copy_(self.valid.T & active[:, None]
+                                       & (self.positions[None, :] < limits[:, None] - 1))
+        if c < self.output_valid.shape[1]:
+            self.output_valid[:, c:].fill_(False)
+        # Local supports can differ at every position. Clear the active retained
+        # rows before restoring root q; padding repeats a kept token with identical bits.
+        probs = self.probabilities[:, :c]
+        probs.zero_()
+        probs.scatter_(2, self.support_ids.permute(1, 0, 2),
+                       self.support_probabilities.permute(1, 0, 2))

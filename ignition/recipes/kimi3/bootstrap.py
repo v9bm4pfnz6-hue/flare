@@ -390,11 +390,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
             result_layouts = [dict(sampled=((slots,), torch.int32), valid=((slots,), torch.bool),
                                    maximum=((slots,), torch.float32), mass=((slots, 1), torch.float32))]
             if drafting:
-                from ignition.components.draft_sampling import PreparedDraftDistribution
+                from ignition.components.draft_sampling import PreparedDraftBlockBroadcast, PreparedDraftDistribution
                 from ignition.components.speculation import SpeculativeAcceptance
                 result_layouts.append(SpeculativeAcceptance.broadcast_layout(slots, max(config.speculative_widths)))
                 if config.draft_tokens:
                     result_layouts.append(PreparedDraftDistribution.broadcast_layout(slots))
+                    if isinstance(weights.config.draft, DFlash2Config):
+                        result_layouts.append(PreparedDraftBlockBroadcast.broadcast_layout(slots, config.draft_tokens))
             result_collective = create_result_broadcast_runtime(group, device, layouts=tuple(result_layouts),
                                                                 ipc=package_storage.peer_storage)
         embedding_collective = create_all_gather_runtime(group, device, max_rows=prefill_gather_rows,

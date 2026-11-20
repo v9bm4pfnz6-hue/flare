@@ -222,8 +222,12 @@ class PreparedRoutedExperts:
         else:
             self.router(logits)
 
-    def __call__(self) -> torch.Tensor:
-        fused_moe.run(binding=self.binding)
+    @property
+    def kernel_workspace(self) -> torch.Tensor | None:
+        return getattr(getattr(self, "binding", None), "kernel_workspace", None)
+
+    def __call__(self, *, skip_workspace_zero: bool = False) -> torch.Tensor:
+        fused_moe.run(binding=self.binding, skip_workspace_zero=skip_workspace_zero)
         return self.output
 
 

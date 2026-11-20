@@ -21,7 +21,7 @@ TILES = ((2, 4), (2, 4), (4, 8), (4, 8), (8, 8), (8, 8), (8, 8), (8, 8), (4, 8))
 # whole width (5.2 to 5.8 us per call over the 187 calls of a round against 3.4 to 3.7 us split, measured
 # by the change's author at 1 to 16 rows). Full-row FP32 sums are then added per chunk in chunk order: the
 # mixture stays within one BF16 unit of the row programs' and the normalized output within three.
-SPLIT_ROWS, SPLIT_CHUNK, SPLIT_WARPS = 16, 1024, 4
+SPLIT_ROWS, SPLIT_CHUNK, SPLIT_WARPS = 32, 1024, 4
 # Per-row partial slots: [squares | dots] x SPLIT_CHUNKS chunks x SPLIT_SOURCES padded sources, then one
 # mixture square sum per chunk.
 SPLIT_SOURCES, SPLIT_CHUNKS = 16, 16

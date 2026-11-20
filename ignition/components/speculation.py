@@ -507,6 +507,120 @@ class PreparedStochasticBlockVerification(PreparedStochasticVerification):
     of P(prefix accepted | drafts) that the scheduler's forecast can validate.
     """
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        import triton
+
+        batch, width, vocab = self.target_probs.shape
+        depth = width - 1
+        device = self.target_probs.device
+        chunks = triton.cdiv(vocab, 4096)
+        self._bv_chunks = chunks
+        self._bv_base_valid = torch.zeros(batch, dtype=torch.bool, device=device)
+        self._bv_eff_limits = torch.zeros(batch, dtype=torch.int32, device=device)
+        self._bv_seed_rep = torch.zeros((batch, max(1, depth)), dtype=torch.int64, device=device)
+        self._bv_offset_rep = torch.zeros((batch, max(1, depth)), dtype=torch.int64, device=device)
+        self._bv_offset_plus1 = torch.zeros(batch, dtype=torch.int64, device=device)
+        self._bv_scales = torch.zeros((batch, width), dtype=torch.float32, device=device)
+        self._bv_scales_exp = torch.zeros((batch, width), dtype=torch.float32, device=device)
+        self._bv_draft_bad = torch.zeros((batch, max(1, depth), chunks), dtype=torch.int8, device=device)
+        self._bv_draft_sum = torch.zeros((batch, max(1, depth), chunks), dtype=torch.float32, device=device)
+        self._bv_target_bad = torch.zeros((batch, width, chunks), dtype=torch.int8, device=device)
+        self._bv_target_sum = torch.zeros((batch, width, chunks), dtype=torch.float32, device=device)
+        self._bv_excess_mass = torch.zeros((batch, max(1, depth), chunks), dtype=torch.float64, device=device)
+        self._bv_bonus_sum = torch.zeros((batch, width), dtype=torch.float32, device=device)
+        self._bv_mass = torch.zeros((batch, max(1, depth)), dtype=torch.float64, device=device)
+        self._bv_outcomes = torch.zeros((batch, max(1, depth), 2), dtype=torch.float32, device=device)
+        self._bv_dec_bits = torch.zeros((batch, max(1, depth)), dtype=torch.int32, device=device)
+        self._bv_accepted = torch.zeros(batch, dtype=torch.int64, device=device)
+        self._bv_correct = torch.zeros(batch, dtype=torch.bool, device=device)
+        self._bv_drafted_mass = torch.zeros(batch, dtype=torch.float32, device=device)
+        self._bv_correction = torch.zeros(batch, dtype=torch.int32, device=device)
+
+    def __call__(self):
+        if not self._prepared:
+            raise RuntimeError("chain verification requires prepare() before capture")
+        batch, width, vocab = self.target_probs.shape
+        depth = width - 1
+        if (self.target_probs.device.type != "cuda" or batch > 16 or width > 16
+                or self.state.capacity > 64 or depth <= 0):
+            return super().__call__()
+        import triton
+        from .speculative_triton import (
+            _BV_BLOCK, _bv_accept_and_residual_prep_kernel, _bv_build_residual_kernel,
+            _bv_finalize_tokens_kernel, _bv_outcomes_kernel, _bv_pass1_kernel, _bv_prep_scales_kernel,
+        )
+
+        out = self.output
+        chunks = self._bv_chunks
+        has_limits = self.token_limits is not None
+        limits_arg = self._bv_eff_limits if not has_limits else self.token_limits
+        # Step 1: validate metadata & compute log-domain scales
+        torch.library.wrap_triton(_bv_prep_scales_kernel)[(1,)](
+            self.slots, self.generations.view(torch.int64), self.live_rows,
+            self.drafts, self.draft_valid, self.target_valid, limits_arg,
+            self.draft_probs, self.target_probs,
+            self.state.generation.view(torch.int64), self.state.status,
+            self.state.seed.view(torch.int64), self.rng.generation.view(torch.int64), self.rng.target_offset,
+            self._bv_base_valid, self.safe_ids, out.offered_drafts, self._bv_eff_limits,
+            self.seed_bits, self.offset, self._bv_seed_rep, self._bv_offset_rep, self._bv_offset_plus1,
+            self._bv_scales, self._bv_scales_exp,
+            self.draft_probs.stride(0), self.draft_probs.stride(1),
+            self.target_probs.stride(0), self.target_probs.stride(1),
+            BATCH=batch, DEPTH=depth, WIDTH=width, CAP=self.state.capacity, VOCAB=vocab,
+            RUNNING=RUNNING, HAS_LIMITS=has_limits, TARGET_RNG_DOMAIN=TARGET_RNG_DOMAIN,
+            num_warps=1, enable_fp_fusion=False)
+        # Step 2: single-pass full-vocab validation + FP64 excess mass + target row sums
+        torch.library.wrap_triton(_bv_pass1_kernel)[(batch, chunks)](
+            self.draft_probs, self.target_probs, self._bv_eff_limits, self._bv_base_valid, self._bv_scales_exp,
+            self._bv_draft_bad, self._bv_draft_sum, self._bv_target_bad, self._bv_target_sum, self._bv_excess_mass,
+            self.draft_probs.stride(0), self.draft_probs.stride(1),
+            self.target_probs.stride(0), self.target_probs.stride(1),
+            DEPTH=depth, WIDTH=width, VOCAB=vocab, CHUNKS=chunks, BLOCK=_BV_BLOCK, HAS_LIMITS=has_limits,
+            num_warps=8, enable_fp_fusion=False)
+        # Step 3: finalize valid flags, FP64 mass reduction, and block-decision outcomes
+        torch.library.wrap_triton(_bv_outcomes_kernel)[(1,)](
+            self._bv_base_valid, out.offered_drafts, self._bv_scales, self._bv_scales_exp, self.safe_ids,
+            self._bv_draft_bad, self._bv_draft_sum, self._bv_target_bad, self._bv_target_sum, self._bv_excess_mass,
+            out.valid, self._bv_bonus_sum, self._bv_mass, self._bv_outcomes,
+            BATCH=batch, DEPTH=depth, WIDTH=width, CHUNKS=chunks, CHUNK_BLOCK=triton.next_power_of_2(chunks),
+            num_warps=2, enable_fp_fusion=False)
+        # Step 4: draw block acceptance decisions via FlashInfer Philox
+        for row in range(batch):
+            dec = sample_probabilities(self._bv_outcomes[row], self._bv_seed_rep[row], self._bv_offset_rep[row])
+            self._bv_dec_bits[row].copy_(dec)
+        # Step 5: compute accepted prefix, survival, and build single winning residual row directly
+        torch.library.wrap_triton(_bv_accept_and_residual_prep_kernel)[(1,)](
+            self._bv_dec_bits, out.valid, out.offered_drafts, self._bv_mass, self._bv_scales_exp,
+            self._bv_accepted, self._bv_correct, self._bv_drafted_mass,
+            out.accepted_drafts, out.proposed_count, out.rng_increment, out.survival,
+            out.survival.stride(0), BATCH=batch, DEPTH=depth, WIDTH=width, DRAW_RES=self.draw_reservation,
+            num_warps=1, enable_fp_fusion=False)
+        residual = self.safe_target_probs.view(-1, vocab)[:batch]
+        torch.library.wrap_triton(_bv_build_residual_kernel)[(batch, chunks)](
+            self.draft_probs, self.target_probs, out.valid, self._bv_accepted, self._bv_correct,
+            self._bv_drafted_mass, self._bv_bonus_sum, self._bv_scales_exp, self._bv_eff_limits, residual,
+            self.draft_probs.stride(0), self.draft_probs.stride(1),
+            self.target_probs.stride(0), self.target_probs.stride(1), residual.stride(0),
+            DEPTH=depth, WIDTH=width, VOCAB=vocab, BLOCK=_BV_BLOCK, HAS_LIMITS=has_limits,
+            num_warps=8, enable_fp_fusion=False)
+        # Step 6: draw correction/bonus token and write final emitted token IDs
+        if batch == 1:
+            corr = sample_probabilities(residual, self.seed_bits, self._bv_offset_plus1)
+            self._bv_correction.copy_(corr)
+        else:
+            for row in range(batch):
+                corr = sample_probabilities(residual[row:row + 1], self.seed_bits[row:row + 1],
+                                            self._bv_offset_plus1[row:row + 1])
+                self._bv_correction[row:row + 1].copy_(corr)
+        torch.library.wrap_triton(_bv_finalize_tokens_kernel)[(1,)](
+            out.valid, self._bv_accepted, self.safe_ids, self._bv_correction, out.token_ids,
+            out.token_ids.stride(0), BATCH=batch, DEPTH=depth, WIDTH=width,
+            num_warps=1, enable_fp_fusion=False)
+        if self.broadcast is not None:
+            self.broadcast()
+        return out
+
     def _verify(self, valid):
         out, depth = self.output, self.drafts.shape[1]
         target, draft = self.safe_target_probs, self.safe_draft_probs
@@ -658,6 +772,57 @@ class PreparedSpeculativeStateCommit:
     def __call__(self):
         state, acceptance, columns = self.state, self.acceptance, self.columns
         width = columns.numel()
+        batch = self.rows.numel()
+        if (self.slots.device.type == "cuda" and self.history is None
+                and batch <= 16 and width <= 16 and state.capacity <= 64
+                and state.rng_counter.ndim == 1):
+            from .speculative_triton import _speculative_state_commit_kernel
+
+            has_limits = self.token_limits is not None
+            has_rng = self.rng is not None
+            has_records = self.records is not None
+            has_survival = self._survival is not None
+            has_lag = self.draft_context_lag is not None
+            dummy_i32 = self.emitted_count
+            dummy_i64 = self.consumed_before
+            dummy_f32 = acceptance.survival
+            torch.library.wrap_triton(_speculative_state_commit_kernel)[(1,)](
+                self.slots, self.generations.view(torch.int64), self.live, self.inputs,
+                self.token_limits if has_limits else dummy_i32, self.copy_offered_mask,
+                acceptance.token_ids, acceptance.proposed_count, acceptance.accepted_drafts,
+                acceptance.offered_drafts, acceptance.valid, acceptance.rng_increment, acceptance.survival,
+                state.generation.view(torch.int64), state.consumed_tokens, state.generated_tokens,
+                state.pending_token, state.max_new_tokens, state.status, state.error_code,
+                state.rng_counter.view(torch.int64), state.eos_token_ids, state.eos_count, state.histogram,
+                self.rng.generation.view(torch.int64) if has_rng else dummy_i64,
+                self.rng.target_offset if has_rng else dummy_i64,
+                self.consumed_before, self.generated_before,
+                self.emitted_ids, self.committed_input_ids, self.emitted_count,
+                self.accepted_count, self.accepted_drafts, self.commit_column,
+                self.owners, self.consumed_after,
+                self._records if has_records else dummy_i64,
+                self.records if has_records else dummy_i64,
+                self._survival if has_survival else dummy_f32,
+                self.survival if has_survival else dummy_f32,
+                self.frame if (has_records or has_survival) else dummy_i32,
+                self.sequence if has_records else dummy_i64,
+                self.inputs.stride(0), acceptance.token_ids.stride(0), acceptance.survival.stride(0),
+                state.eos_token_ids.stride(0), state.histogram.stride(0),
+                self._records.stride(0) if has_records else 1,
+                self._survival.stride(0) if has_survival else 1,
+                state.consumed_tokens.stride(0),
+                BATCH=batch, WIDTH=width, CAP=state.capacity, VOCAB=state.vocab_size,
+                EOS_COLS=state.eos_token_ids.shape[1], TOKEN_CAP=self.token_capacity,
+                REC_FIELDS=self._records.shape[1], VEC_TOK_FIELD=VECTOR_TOKENS_FIELD,
+                RUNNING=RUNNING, FINISHED=FINISHED, ERROR=ERROR,
+                DUP_SLOT=DUPLICATE_SLOT, INV_DIST=INVALID_DISTRIBUTION, INV_SPEC=INVALID_SPECULATION,
+                HAS_LIMITS=has_limits, HAS_RNG=has_rng, HAS_RECORDS=has_records,
+                HAS_SURVIVAL=has_survival, HAS_LAG=has_lag,
+                DRAFT_LAG=self.draft_context_lag if has_lag else 0,
+                num_warps=1, enable_fp_fusion=False)
+            if has_records:
+                self.logprobs()
+            return self
         safe = self.slots.long().clamp(0, state.capacity - 1)
         selected = ((self.rows < self.live[0]) & (self.live[0] >= 0) & (self.live[0] <= self.rows.numel())
             & (self.slots >= 0) & (self.slots < state.capacity) & (state.generation[safe] == self.generations))

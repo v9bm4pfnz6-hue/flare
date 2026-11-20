@@ -153,7 +153,8 @@ class UnquantizedProjection:
                                    weight=weight, bias=bias),
         ),))
 
-    def __call__(self, source: torch.Tensor) -> torch.Tensor:
+    def __call__(self, source: torch.Tensor, *, workspace: torch.Tensor | None = None) -> torch.Tensor:
+        del workspace
         if self.dense:
             torch.ops.flare.sm103_dense_out(source, self.weight, self.output, self.plan.handle)
             return self.output
@@ -397,7 +398,8 @@ class QuantizedProjection:
         ),))
         register_finalizer(session, lambda: setattr(self, "workspace", selected_workspace()), workspace=workspace)
 
-    def __call__(self, source: torch.Tensor) -> torch.Tensor:
+    def __call__(self, source: torch.Tensor, *, workspace: torch.Tensor | None = None) -> torch.Tensor:
+        ws = self.workspace if workspace is None else workspace
         if self.encoded is not None:
             from b12x import gemm
             from b12x.quantization import mxfp8
@@ -405,14 +407,14 @@ class QuantizedProjection:
             if self.quantizer_plan is not None:
                 mxfp8.quantize_dense_rows(source, *self.encoded_bases, plan=self.quantizer_plan)
             gemm.mxfp8_mm_bases(self.encoded_bases[0], self.encoded_bases[2],
-                self.parts[0], self.parts[1], self.output, self.workspace, plan=self.plan)
+                self.parts[0], self.parts[1], self.output, ws, plan=self.plan)
             return self.output
         if self.sm103:
             values, scales, gain = self.parts
-            torch.ops.flare.sm103_packed_out(source, values, scales, gain, self.output, self.workspace,
+            torch.ops.flare.sm103_packed_out(source, values, scales, gain, self.output, ws,
                                              self.plan.handle)
         else:
-            blockscaled.mm(source, self.weight, out=self.output, plan=self.plan, workspace=self.workspace)
+            blockscaled.mm(source, self.weight, out=self.output, plan=self.plan, workspace=ws)
         if self.bias is not None:
             self.output.add_(self.bias)
         return self.output

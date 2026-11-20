@@ -45,6 +45,97 @@ def _select_share(TopValues, Keys, Indices, Scores, Rank, Output, row_stride,
 
 
 @triton.jit
+def _score_to_u32(v):
+    b = tl.where(v == 0.0, 0.0, v).to(tl.uint32, bitcast=True)
+    neg = (b & tl.full([], 0x80000000, tl.uint32)) != 0
+    return tl.where(neg, b ^ tl.full([], 0xFFFFFFFF, tl.uint32), b ^ tl.full([], 0x80000000, tl.uint32))
+
+
+@triton.jit
+def _u32_to_score(u):
+    pos = (u & tl.full([], 0x80000000, tl.uint32)) != 0
+    b = tl.where(pos, u ^ tl.full([], 0x80000000, tl.uint32), u ^ tl.full([], 0xFFFFFFFF, tl.uint32))
+    return b.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _fused_select_share_and_records(Keys, Indices, Scores, Rank, Positions, Pages, Output, Counts,
+                                    row_stride, position_stride, page_row_stride, page_col_stride,
+                                    K: tl.constexpr, COLUMNS: tl.constexpr, WORLD: tl.constexpr,
+                                    PAGE: tl.constexpr, BLOCK: tl.constexpr):
+    # Single-launch DCP candidate share + record mapping for WORLD == 3: keeps all 3 peers in registers,
+    # skips cutoff selection completely when total <= K, and uses 4-pass 8-bit tl.histogram radix selection
+    # when total > K (eliminating DSATiledTopkKernel at every context length).
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, BLOCK)
+    mask = col < K
+    rank = tl.load(Rank).to(tl.int32)
+    base = Keys + (row * WORLD) * K
+    v0 = tl.load(base + 0 * K + col, mask=mask, other=-float("inf"))
+    v1 = tl.load(base + 1 * K + col, mask=mask, other=-float("inf"))
+    v2 = tl.load(base + 2 * K + col, mask=mask, other=-float("inf"))
+    n_inf = -float("inf")
+    total = (tl.sum((v0 > n_inf).to(tl.int32), 0)
+             + tl.sum((v1 > n_inf).to(tl.int32), 0)
+             + tl.sum((v2 > n_inf).to(tl.int32), 0))
+    cutoff = tl.full((), -float("inf"), tl.float32)
+    greater = tl.full((), 0, tl.int32)
+    earlier = tl.full((), 0, tl.int32)
+    if total > K:
+        u0 = _score_to_u32(v0)
+        u1 = _score_to_u32(v1)
+        u2 = _score_to_u32(v2)
+        prefix = tl.full((), 0, tl.uint32)
+        rem_k = tl.full((), K, tl.int32)
+        bins = tl.arange(0, 256)
+        for shift in tl.static_range(24, -1, -8):
+            if shift < 24:
+                p_shift = shift + 8
+                p_val = prefix >> p_shift
+                m0 = mask & ((u0 >> p_shift) == p_val)
+                m1 = mask & ((u1 >> p_shift) == p_val)
+                m2 = mask & ((u2 >> p_shift) == p_val)
+            else:
+                m0 = mask
+                m1 = mask
+                m2 = mask
+            b0 = ((u0 >> shift) & 255).to(tl.int32)
+            b1 = ((u1 >> shift) & 255).to(tl.int32)
+            b2 = ((u2 >> shift) & 255).to(tl.int32)
+            h = tl.histogram(b0, 256, mask=m0) + tl.histogram(b1, 256, mask=m1) + tl.histogram(b2, 256, mask=m2)
+            tot = tl.sum(h, 0)
+            ge = tot - (tl.cumsum(h, 0) - h)
+            chosen_bin = tl.max(tl.where(ge >= rem_k, bins, 0), 0)
+            gt_chosen = tl.sum(tl.where(bins > chosen_bin, h, 0), 0)
+            rem_k = rem_k - gt_chosen
+            prefix = prefix | (chosen_bin.to(tl.uint32) << shift)
+        cutoff = _u32_to_score(prefix)
+        greater = (tl.sum((v0 > cutoff).to(tl.int32), 0)
+                   + tl.sum((v1 > cutoff).to(tl.int32), 0)
+                   + tl.sum((v2 > cutoff).to(tl.int32), 0))
+        earlier = (tl.sum((v0 == cutoff).to(tl.int32), 0) * (rank > 0).to(tl.int32)
+                   + tl.sum((v1 == cutoff).to(tl.int32), 0) * (rank > 1).to(tl.int32)
+                   + tl.sum((v2 == cutoff).to(tl.int32), 0) * (rank > 2).to(tl.int32))
+    index = tl.load(Indices + row * row_stride + col, mask=mask, other=-1)
+    score = tl.load(Scores + row * row_stride + col, mask=mask, other=-float("inf"))
+    valid = mask & (index >= 0) & (score > n_inf)
+    equal = valid & (score == cutoff)
+    places = K - greater - earlier
+    chosen = valid & ((total <= K) | (score > cutoff) | (equal & (tl.cumsum(equal.to(tl.int32), 0) <= places)))
+    position = tl.load(Positions + row * position_stride)
+    logical = index.to(tl.int64) * WORLD + rank.to(tl.int64)
+    live = chosen & (logical >= 0) & (logical <= position)
+    count = tl.sum(live.to(tl.int32), 0)
+    local = tl.sort(tl.where(live, index, 2147483647), descending=False).to(tl.int64)
+    page_col = tl.minimum(local // PAGE, COLUMNS - 1)
+    page = tl.load(Pages + row * page_row_stride + page_col * page_col_stride,
+                   mask=mask & (col < count), other=-1).to(tl.int64)
+    physical = tl.where((col < count) & (page >= 0), page * PAGE + local % PAGE, -1)
+    tl.store(Output + row * K + col, physical.to(tl.int32), mask=mask)
+    tl.store(Counts + row, count)
+
+
+@triton.jit
 def _select_share_and_records(TopValues, Keys, Indices, Scores, Rank, Positions, Pages, Output, Counts,
                               row_stride, position_stride, page_row_stride, page_col_stride,
                               K: tl.constexpr, COLUMNS: tl.constexpr, WORLD: tl.constexpr,
@@ -141,6 +232,12 @@ class State:
 
     def run_records(self, gathered, lengths, indices, scores, rank, positions, pages, page_size, output, counts, scratch):
         q, p = self.query, self.programs
+        if q.world == 3 and gathered.device.type == "cuda":
+            torch.library.wrap_triton(_fused_select_share_and_records)[(q.rows,)](
+                gathered, indices, scores, rank, positions, pages, output, counts,
+                indices.stride(0), positions.stride(0), pages.stride(0), pages.stride(1),
+                q.topk, pages.shape[1], q.world, page_size, triton.next_power_of_2(q.topk), num_warps=8)
+            return
         order, top_values = _buffers(scratch, q)
         run_row_topk(row_logits=gathered, lengths=lengths, topk=q.topk, output_values=top_values,
                      output_indices=order, write_values=True, launcher=p["topk"])

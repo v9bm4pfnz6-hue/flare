@@ -152,8 +152,13 @@ class PreparedMLA:
         scale = 192 ** -.5
         self.sparse = None
         self.pcp = None
+        pcp_local_rows = -(-tokens // (16 * 9)) * 16
         pcp_enabled = (self.dual_wave and pcp_weights is not None and context is not None
-                       and context.pcp_packets is not None and tokens == context.pcp_packets.global_rows)
+                       and context.pcp_packets is not None
+                       and pcp_local_rows % 2 == 0
+                       and pcp_local_rows * 9 <= context.pcp_packets.global_rows
+                       and (pcp_local_rows // 2) * 9 >= tokens // 2
+                       and pcp_local_rows * 96 <= tokens * heads)
         if index_cache is not None:
             from .dsa import PreparedDSA
 

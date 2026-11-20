@@ -20,14 +20,17 @@ from .projections import prepare_projection
 
 
 @triton.jit
-def _owner_inputs(Norm, Positions, Rank, LocalNorm, LocalPositions, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+def _owner_inputs(Norm, Positions, Rank, LocalNorm, LocalPositions,
+                  WIDTH: tl.constexpr, BLOCK: tl.constexpr, TOTAL_TOKENS: tl.constexpr = 0):
     local = tl.program_id(0).to(tl.int64)
     row = local * 9 + tl.load(Rank).to(tl.int64)
+    in_bounds = (row < TOTAL_TOKENS) if TOTAL_TOKENS > 0 else True
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    values = tl.load(Norm + row * WIDTH + col, mask=col < WIDTH, other=0.)
+    values = tl.load(Norm + row * WIDTH + col, mask=in_bounds & (col < WIDTH), other=0.)
     tl.store(LocalNorm + local * WIDTH + col, values, mask=col < WIDTH)
     if tl.program_id(1) == 0:
-        tl.store(LocalPositions + local, tl.load(Positions + row))
+        pos = tl.load(Positions + row, mask=in_bounds, other=-1)
+        tl.store(LocalPositions + local, pos)
 
 
 @triton.jit
@@ -40,18 +43,38 @@ def _pack_heads(Expanded, Pack, first, half, ROWS: tl.constexpr, COLS: tl.conste
     tl.store(Pack + (dest * ROWS + row) * COLS + col, value, mask=col < COLS)
 
 
+@triton.jit
+def _unpack_heads_out(Receive, Expanded, first, half, ROWS: tl.constexpr, TOTAL_TOKENS: tl.constexpr,
+                      COLS: tl.constexpr, BLOCK: tl.constexpr):
+    owner = tl.program_id(0) // half
+    local_row = first + tl.program_id(0) % half
+    global_row = local_row.to(tl.int64) * 9 + owner.to(tl.int64)
+    if global_row >= TOTAL_TOKENS:
+        return
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    val = tl.load(Receive + (owner.to(tl.int64) * ROWS + local_row.to(tl.int64)) * COLS + col,
+                  mask=col < COLS, other=0.)
+    tl.store(Expanded + global_row * COLS + col, val, mask=col < COLS)
+
+
 _HANDLES = itertools.count(1)
 _PACKETS = {}
 
 
-def pcp_scratch_views(query, absorbed, selection_table, owned_rows):
+def pcp_scratch_views(query, absorbed, selection_table, owned_rows, *, auxiliary_fn=None):
     """Reuse buffers whose active elements and lifetimes are disjoint in the all-head graph."""
     heads = 96
     expanded = query.view(-1)[:owned_rows * heads * 128].view(owned_rows, heads, 128)
     # TP9 allocates eleven physical heads per rank (99 across a group). The unused tail
-    # beyond the 96 real absorbed heads covers the entire normalized latent input.
+    # beyond the 96 real absorbed heads covers the entire normalized latent input when
+    # tokens == owned_rows * 9; padded dual-wave capacities fall back to a shared 1.4 MiB view.
     start = owned_rows * heads * RECORD_BYTES
-    norm = absorbed.view(-1)[start:start + owned_rows * 1536].view(owned_rows, 1536)
+    if start + owned_rows * 1536 <= absorbed.numel():
+        norm = absorbed.view(-1)[start:start + owned_rows * 1536].view(owned_rows, 1536)
+    elif auxiliary_fn is not None:
+        norm = auxiliary_fn("pcp_norm", (owned_rows, 1536), absorbed.dtype)
+    else:
+        raise ValueError("PCP9 absorbed scratch cannot hold padded owner norm without auxiliary storage")
     # Only the leading owned_rows of the old TP selection table stay live as MLA indices.
     packet_elements = 9 * owned_rows * 11 * 128
     packets = selection_table[owned_rows:].view(torch.bfloat16).view(-1)[:packet_elements].view(9, owned_rows, 11 * 128)
@@ -103,24 +126,28 @@ class PreparedPcpAttention:
     def __init__(self, mla, weights, context, *, buffers, session, coordinator, name, workspace):
         sparse = mla.sparse.prefill
         self.rows, self.world, heads = sparse.total_local_rows, sparse.world, 96
+        self.total_tokens = mla.query_norm.shape[0]
         self.channel = context.pcp_packets
-        if (self.world != 9 or self.rows * self.world != self.channel.global_rows
+        if (self.world != 9 or self.rows % 2 != 0 or self.rows * self.world > self.channel.global_rows
+                or (self.rows // 2) * self.world < self.total_tokens // 2
                 or sparse.partitioned or sparse.owned_selected is None
                 or not mla.can_split_sparse or mla.rotary is not None):
-            raise ValueError("Kimi PCP9 requires the full dual-wave 4608-row DSA graph and strided query ownership")
+            raise ValueError("Kimi PCP9 requires a dual-wave DSA graph within channel capacity and strided query ownership")
         self.half = self.rows // 2
+        self.exact_rows = (self.rows * self.world == self.total_tokens)
         self.owner = context.tp_shards.owner
         self.norm, self.positions = mla.query_norm, mla.metadata.positions
         self.selected = sparse.owned_selected
         self.physical, self.counts = sparse.all_physical[:self.rows], sparse.all_counts[:self.rows]
-        self.output = mla.expanded.view(self.rows, self.world, 11 * 128)
-        self.receive = self.channel.staging.view(torch.bfloat16).view(self.world, self.rows, 11 * 128)
+        self.expanded_flat = mla.expanded
+        self.output = mla.expanded.view(self.rows, self.world, 11 * 128) if self.exact_rows else None
+        self.receive = self.channel.staging[:self.world * self.rows].view(torch.bfloat16).view(self.world, self.rows, 11 * 128)
         device = self.norm.device
 
         def auxiliary(key, shape, dtype):
-            if key not in buffers:
+            if key not in buffers or buffers[key].numel() < int(torch.Size(shape).numel()):
                 buffers[key] = torch.zeros(shape, dtype=dtype, device=device)
-            return buffers[key]
+            return buffers[key].view(-1)[:int(torch.Size(shape).numel())].view(shape)
 
         def compact(original, width):
             # The head-sharded working buffers are inactive in this graph. Each covers 99 physical heads
@@ -131,7 +158,8 @@ class PreparedPcpAttention:
         # The Q projection and tail copy finish before either value expansion starts. Both
         # expansion waves may therefore overwrite the old Q projection's output.
         self.input, self.expanded, self.packed = pcp_scratch_views(mla.query, mla.absorbed,
-                                                                  sparse.all_physical, self.rows)
+                                                                  sparse.all_physical, self.rows,
+                                                                  auxiliary_fn=auxiliary)
         self.local_positions = auxiliary("positions", (self.rows,), self.positions.dtype)
         self.query = compact(mla.query, 192)
         self.absorbed = compact(mla.absorbed, RECORD_BYTES)
@@ -163,7 +191,7 @@ class PreparedPcpAttention:
         width = self.norm.shape[1]
         _launch(_owner_inputs, (self.rows, triton.cdiv(width, 512)),
                 (self.norm, self.positions, self.owner, self.input, self.local_positions),
-                WIDTH=width, BLOCK=512, num_warps=4)
+                TOTAL_TOKENS=self.total_tokens, WIDTH=width, BLOCK=512, num_warps=4)
 
     def sort_selection(self):
         _launch(_filter_sort_selected, (self.rows,),
@@ -191,7 +219,12 @@ class PreparedPcpAttention:
                 (self.expanded, self.packed, first, self.half), ROWS=self.rows, COLS=cols, BLOCK=512, num_warps=4)
         _send_packets(self.packed, self.receive, self.channel.handle, wave)
         self.ready(self.flag)
-        self.output[sl].copy_(self.receive[:, sl].transpose(0, 1))
+        if self.exact_rows:
+            self.output[sl].copy_(self.receive[:, sl].transpose(0, 1))
+        else:
+            _launch(_unpack_heads_out, (self.world * self.half, triton.cdiv(cols, 512)),
+                    (self.receive, self.expanded_flat, first, self.half),
+                    ROWS=self.rows, TOTAL_TOKENS=self.total_tokens, COLS=cols, BLOCK=512, num_warps=4)
         if wave == 1:
             # All readers must finish before any rank reuses this channel for the next DSA layer.
             self.ready(self.flag)

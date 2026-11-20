@@ -328,6 +328,9 @@ class SpeculativePreparation:
         self.markov_runtime = None
         self.result_runtime = result_runtime
         self.draft_temperature = draft_temperature
+        self.block_proposal_broadcast = True
+        self.trim_target_head = True
+        self.trim_draft_head = True
         layers = {i: w["attention"] for i, w in enumerate(weights.layers) if weights.config.layers[i] == "kda"}
         heads = padded_width(weights.config.text["linear_attn_config"]["num_heads"], weights.shard.world_size)
         self.kda_records = KDARecords.allocate(layers, requests.capacity+1, heads, pool.backing.device, window=draft_tokens+1)

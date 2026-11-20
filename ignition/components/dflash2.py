@@ -63,7 +63,29 @@ def _dflash_rms_norm_kernel(Source, Weight, Indices, Out, src_stride, out_stride
     tl.store(Out + out_row * out_stride + cols, (weight * normalized.to(tl.float32)).to(Out.dtype.element_ty), mask=valid)
 
 
-def _rms_norm_into(source, norm_module, out, *, indices=None):
+@triton.jit
+def _dflash_rms_norm_slice_kernel(Source, Weight, Indices, Out, src_stride, out_stride, eps,
+                                  HAS_INDICES: tl.constexpr, HEAD_OFFSET: tl.constexpr,
+                                  SLICE_LEN: tl.constexpr, BLOCK_LEN: tl.constexpr,
+                                  WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    out_row = tl.program_id(0).to(tl.int64)
+    lane = out_row // SLICE_LEN
+    pos = out_row % SLICE_LEN
+    idx_pos = lane * BLOCK_LEN + HEAD_OFFSET + pos
+    if HAS_INDICES:
+        src_row = tl.load(Indices + idx_pos).to(tl.int64)
+    else:
+        src_row = idx_pos
+    cols = tl.arange(0, BLOCK)
+    valid = cols < WIDTH
+    val = tl.load(Source + src_row * src_stride + cols, mask=valid, other=0.0).to(tl.float32)
+    mean_sq = tl.math.div_rn(tl.sum(val * val), float(WIDTH))
+    normalized = (val * tl.rsqrt(mean_sq + eps)).to(Out.dtype.element_ty)
+    weight = tl.load(Weight + cols, mask=valid, other=0.0).to(tl.float32)
+    tl.store(Out + out_row * out_stride + cols, (weight * normalized.to(tl.float32)).to(Out.dtype.element_ty), mask=valid)
+
+
+def _rms_norm_into(source, norm_module, out, *, indices=None, row_slice=None):
     weight = norm_module.weight
     eps = float(norm_module.variance_epsilon)
     width = weight.numel()
@@ -72,12 +94,23 @@ def _rms_norm_into(source, norm_module, out, *, indices=None):
             and source.shape[1] == width and out.shape[1] == width
             and source.stride(1) == 1 and out.stride(1) == 1 and block <= 8192):
         rows = out.shape[0]
-        torch.library.wrap_triton(_dflash_rms_norm_kernel)[(rows,)](
-            source, weight, source if indices is None else indices, out,
-            source.stride(0), out.stride(0), eps, indices is not None, width, block,
-            num_warps=4 if block <= 2048 else 8, enable_fp_fusion=False)
+        if row_slice is not None:
+            head_offset, slice_len, block_len = row_slice
+            torch.library.wrap_triton(_dflash_rms_norm_slice_kernel)[(rows,)](
+                source, weight, source if indices is None else indices, out,
+                source.stride(0), out.stride(0), eps, indices is not None,
+                head_offset, slice_len, block_len, width, block,
+                num_warps=4 if block <= 2048 else 8, enable_fp_fusion=False)
+        else:
+            torch.library.wrap_triton(_dflash_rms_norm_kernel)[(rows,)](
+                source, weight, source if indices is None else indices, out,
+                source.stride(0), out.stride(0), eps, indices is not None, width, block,
+                num_warps=4 if block <= 2048 else 8, enable_fp_fusion=False)
         return out
     inp = source if indices is None else source[indices]
+    if row_slice is not None:
+        head_offset, slice_len, block_len = row_slice
+        inp = inp.view(-1, block_len, width)[:, head_offset:head_offset + slice_len, :].reshape(-1, width)
     out.copy_(norm_module(inp))
     return out
 
@@ -328,7 +361,7 @@ class PreparedDraft:
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime, embedding_runtime,
                  coordinator, session, name, workspace, buffers, embedding, head,
                  output_multiplier, final_logit_softcapping, attention_factory=DraftAttention,
-                 convolution_runtime=None):
+                 convolution_runtime=None, head_row_slice=None):
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
         c, s = weights.config.draft, scratch
         stages = buffers.fork()
@@ -352,12 +385,30 @@ class PreparedDraft:
             self.layers.append((_norm(layer.input_norm, c.text["rms_norm_eps"]), conv["attention_conv"], attention,
                 _norm(layer.post_attention_norm, c.text["rms_norm_eps"]), conv["mlp_conv"], mlp, reduction))
         self.norm = _norm(weights.draft.norm, c.text["rms_norm_eps"])
-        self.head = PreparedVocabularyProjection(s.hidden, head, s.local_logits, s.gathered_logits,
-            runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
-            activation_mode="a16", workspace=workspace)
-        selector_key = (s.hidden.shape[0], id(weights.draft.selector))
+        batch = s.hidden.shape[0] // s.block_size
+        if head_row_slice is not None:
+            start_pos, stop_pos = head_row_slice
+            if not (0 <= start_pos < stop_pos <= s.block_size):
+                raise ValueError("draft head row slice must select a non-empty sub-range of the proposal block")
+            per_lane = stop_pos - start_pos
+            n_head = batch * per_lane
+            self.head_row_slice_cfg = (start_pos, per_lane, s.block_size)
+            self.head_offset = start_pos
+            self.head_per_lane = per_lane
+        else:
+            n_head = s.hidden.shape[0]
+            self.head_row_slice_cfg = None
+            self.head_offset = 0
+            self.head_per_lane = s.block_size
+        self.head_hidden = s.hidden[:n_head]
+        self.head_gathered_logits = s.gathered_logits[:n_head]
+        self.head_logits = s.logits[:n_head]
+        self.head = PreparedVocabularyProjection(self.head_hidden, head, s.local_logits[:n_head],
+            self.head_gathered_logits, runtime=vocabulary_runtime, coordinator=coordinator, session=session,
+            name=name + ".head", activation_mode="a16", workspace=workspace)
+        selector_key = (n_head, self.head_per_lane, id(weights.draft.selector))
         if selector_key not in s.selectors:
-            selector = PreparedCandidateSelector(s.hidden.view(-1, s.block_size, s.hidden.shape[-1]),
+            selector = PreparedCandidateSelector(self.head_hidden.view(batch, self.head_per_lane, -1),
                 weights.draft.selector, top_k=c.text["dflash_config"]["selector_top_k"], session=session,
                 name=name + ".selector")
             s.selectors[selector_key] = selector
@@ -374,12 +425,13 @@ class PreparedDraft:
             conv.finish(attention(conv.prepare(s.normalized)), residual=s.embedding)
             _rms_norm_into(s.embedding, post_norm, s.normalized)
             mlp_conv.finish(reduce(mlp(mlp_conv.prepare(s.normalized))), residual=s.embedding)
-        _rms_norm_into(s.embedding, self.norm, s.hidden, indices=self.metadata.sample_indices)
-        self.head(s.hidden)
+        _rms_norm_into(s.embedding, self.norm, self.head_hidden,
+                       indices=self.metadata.sample_indices, row_slice=self.head_row_slice_cfg)
+        self.head(self.head_hidden)
         # The unary transform consumes the head result in FP32.
-        finalize_vocabulary_logits(s.gathered_logits, s.logits, c.text["vocab_size"],
+        finalize_vocabulary_logits(self.head_gathered_logits, self.head_logits, c.text["vocab_size"],
                                    multiplier=self.multiplier, softcap=self.softcap)
-        self.selector.prepare(s.hidden.view(-1, s.block_size, s.hidden.shape[-1]))
+        self.selector.prepare(self.head_hidden.view(-1, self.head_per_lane, self.head_hidden.shape[-1]))
 
     def scratch_tensors(self):
         return self.scratch.scratch_tensors(), self.selector.projected

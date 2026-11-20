@@ -76,6 +76,20 @@ def _fake_join_shared_expert(source, routed, outputs, workspace, auxiliary_strea
     pass
 
 
+@torch.library.custom_op("flare::kimi3_zero_moe_workspace", mutates_args=("target",))
+def _zero_moe_workspace(dependency: torch.Tensor, target: torch.Tensor, auxiliary_stream: int) -> None:
+    main = torch.cuda.current_stream(dependency.device)
+    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=dependency.device)
+    auxiliary.wait_stream(main)
+    with torch.cuda.stream(auxiliary):
+        target.zero_()
+
+
+@_zero_moe_workspace.register_fake
+def _fake_zero_moe_workspace(dependency, target, auxiliary_stream) -> None:
+    pass
+
+
 @torch.library.custom_op("flare::kimi3_start_shared_expert_stage1", mutates_args=("outputs", "workspace"))
 def _start_shared_expert_stage1(source: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor | None,
                                 outputs: list[torch.Tensor], workspace: torch.Tensor, plan: int,
@@ -357,9 +371,9 @@ class PreparedLatentMoE:
                                       self.experts.plan, self.up.plan)
                                   if concurrent_shared and (self.route_gather is not None or self.prefill_route_gather is not None) else ())
 
-    def phase_down_pack(self, source):
+    def phase_down_pack(self, source, *, side_ws=None):
         self.router_projection(source)
-        self.down(source)
+        self.down(source, workspace=side_ws)
         self.prefill_route_gather.pack_ring()
 
     def phase_route_ring(self):
@@ -378,8 +392,8 @@ class PreparedLatentMoE:
             self.expert_reduce(self.expert_output)
             rms_norm_columns(self.latent_sum, self.latent_norm, self.up_input, self.eps, begin=self.latent_begin)
 
-    def phase_up_combine(self, shared_out):
-        self.up(self.up_input)
+    def phase_up_combine(self, shared_out, *, side_ws=None):
+        self.up(self.up_input, workspace=side_ws)
         self.output.add_(shared_out)
         return self.output
 
@@ -388,9 +402,16 @@ class PreparedLatentMoE:
         if self.shared.concurrent and not two_stage:
             self.shared.start(source)
         logits = self.router_projection(source)
+        prezeroed = False
         if self.route_gather is not None:
             self.down(source)
+            kw = self.experts.kernel_workspace
+            if self.shared.concurrent and not two_stage and kw is not None:
+                _zero_moe_workspace(self.down.output, kw, self.shared.stream_handle)
+                prezeroed = True
             self.route_gather()
+            if prezeroed:
+                self.shared.join_stage1(source, self.latent)
         elif self.prefill_route_gather is not None:
             self.down(source)
             if two_stage:
@@ -414,7 +435,7 @@ class PreparedLatentMoE:
             self.router(self.router_logits)
             self.source.copy_(source.index_select(1, self.hidden_columns))
             self.down_reduce(self.down(self.source))
-        routed = self.experts()
+        routed = self.experts(skip_workspace_zero=True) if prezeroed else self.experts()
         if two_stage:
             # Stage 2 (shared down projection) runs concurrently with the copy-engine expert reduction.
             self.shared.start_stage2(routed)
@@ -424,7 +445,10 @@ class PreparedLatentMoE:
             self.expert_reduce(routed)
             rms_norm_columns(self.latent_sum, self.latent_norm, self.up_input, self.eps, begin=self.latent_begin)
         self.up(self.up_input)
-        shared = self.shared.finish(source, self.output) if self.shared.concurrent else self.shared(source)
+        if prezeroed:
+            shared = self.shared.down.output
+        else:
+            shared = self.shared.finish(source, self.output) if self.shared.concurrent else self.shared(source)
         if defer_shared_add:
             return self.output, shared
         self.output.add_(shared)
@@ -441,7 +465,8 @@ class PreparedDecoder:
 
     def __init__(self, weights, scratch, metadata, pool, *, mode, runtime, vocabulary_runtime, embedding_runtime, router_runtime, vision_state,
                  coordinator, session, name, workspace, buffers, kda_records=None, route_runtime=None, context=None,
-                 latent_runtimes=(), scoring=None, prefill_route_runtime=None, ring_gather=False, stats_runtime=None):
+                 latent_runtimes=(), scoring=None, prefill_route_runtime=None, ring_gather=False, stats_runtime=None,
+                 head_rows=None):
         # Verification records its candidate rows; other modes ignore records.
         if mode not in ("prefill", "decode", "verify") or mode == "verify" and kda_records is None:
             raise ValueError("Kimi K3 verification decodes recorded candidate rows")
@@ -555,11 +580,15 @@ class PreparedDecoder:
             self.dual_total_w1 = self.buffers['dual_total_w1'][:self.half_pad_rows]
             self.delta_a = DeltaMetadata.allocate(1, source.device)
             self.delta_b = DeltaMetadata.allocate(1, source.device)
-            try:
-                _hi_prio = min(-1, int(torch.cuda.Stream.priority_range()[1]))
-            except Exception:
-                _hi_prio = -1
-            self.comm_priority_stream = torch.cuda.Stream(device=source.device, priority=_hi_prio)
+            shared_comm = getattr(workspace, "_comm_priority_stream", None)
+            if shared_comm is None:
+                try:
+                    _hi_prio = min(-1, int(torch.cuda.Stream.priority_range()[1]))
+                except Exception:
+                    _hi_prio = -1
+                shared_comm = torch.cuda.Stream(device=source.device, priority=_hi_prio)
+                workspace._comm_priority_stream = shared_comm
+            self.comm_priority_stream = shared_comm
             self.comm_stream_handle = self.comm_priority_stream.cuda_stream
             self.comp_stream_handle = workspace.auxiliary_stream.cuda_stream
             self.dual_layers = []
@@ -653,6 +682,19 @@ class PreparedDecoder:
                         accumulation_buffers=accumulation_buffers, reduction_staging=reduction_staging,
                         copy_engine=True, gather_ring=active_gather_ring, stats_runtime=stats_runtime,
                         concurrent_shared=False)
+                    moe_a._side_up_ws = None
+                    moe_b._side_down_ws = None
+                    if workspace is not None and workspace.overlap and getattr(self, 'owned_prefill', None) is None:
+                        workspace.register_parallel(moe_a.experts.plan, moe_b.down.plan)
+                        workspace.register_parallel(moe_b.experts.plan, moe_a.up.plan)
+                        def _refresh_dw_side(ma=moe_a, mb=moe_b, arena=workspace):
+                            exp_a_b = ma.experts.plan.memory_requirements().scratch_nbytes
+                            down_b_b = mb.down.plan.memory_requirements().scratch_nbytes
+                            _, mb._side_down_ws = arena.views(((exp_a_b,), torch.uint8), ((down_b_b,), torch.uint8))
+                            exp_b_b = mb.experts.plan.memory_requirements().scratch_nbytes
+                            up_a_b = ma.up.plan.memory_requirements().scratch_nbytes
+                            _, ma._side_up_ws = arena.views(((exp_b_b,), torch.uint8), ((up_a_b,), torch.uint8))
+                        register_finalizer(session, _refresh_dw_side, workspace=workspace)
                     moe_out_p0 = moe_dw['w0']['output'][:pad_r]
                     moe_out_p1 = moe_dw['w1']['output'][:pad_r]
                     mlp_red_a = copy_engine_reduction(moe_out_p0, tot_w0, runtime=runtime,
@@ -721,7 +763,10 @@ class PreparedDecoder:
         self.residual = ResidualStream(r["prefix"][:tokens], r["blocks"][:tokens], self.buffers["moe"]["output"][:tokens])
         self.scoring = None if scoring is None else scoring.prepare(self.residual.output, weights.head,
             vocabulary=weights.config.text["vocab_size"], session=session, coordinator=coordinator, name=name + ".prompt")
-        self.head = PreparedVocabularyProjection(scratch.hidden, weights.head, scratch.local_logits, scratch.logits,
+        self.head_rows = (scratch.hidden.shape[0] if head_rows is None
+                          else min(int(head_rows), scratch.hidden.shape[0]))
+        self.head = PreparedVocabularyProjection(scratch.hidden[:self.head_rows], weights.head,
+            scratch.local_logits[:self.head_rows], scratch.logits[:self.head_rows],
             runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head")
         self.replay = None
         if mode == "verify":
@@ -743,15 +788,24 @@ class PreparedDecoder:
 
     def __call__(self):
         m, d, c = self.metadata, self.delta, self.weights.config.text
-        active = m.lengths > 0
-        d.query_start_loc.copy_(m.query_start_loc)
-        d.convolution_slots.copy_(torch.where(active, m.state_rows, -1))
-        torch.eq(m.starts, 0, out=d.fresh)
-        d.state_indices[:, 0].copy_(m.state_rows)
-        d.initial_state_indices.copy_(torch.where(m.starts > 0, m.state_rows, 0))
-        d.final_state_indices.copy_(m.state_rows)
-        d.num_tokens.copy_(m.live_counts[:1])
-        d.num_seqs.copy_(m.live_counts[1:])
+        if m.lengths.device.type == "cuda" and m.lengths.numel() <= 16:
+            from ignition.components.speculative_triton import _prepare_delta_metadata_kernel
+
+            torch.library.wrap_triton(_prepare_delta_metadata_kernel)[(1,)](
+                m.query_start_loc, m.lengths, m.starts, m.state_rows, m.live_counts,
+                d.query_start_loc, d.convolution_slots, d.fresh, d.state_indices,
+                d.initial_state_indices, d.final_state_indices, d.num_tokens, d.num_seqs,
+                d.state_indices.stride(0), ROWS=m.lengths.numel(), num_warps=1, enable_fp_fusion=False)
+        else:
+            active = m.lengths > 0
+            d.query_start_loc.copy_(m.query_start_loc)
+            d.convolution_slots.copy_(torch.where(active, m.state_rows, -1))
+            torch.eq(m.starts, 0, out=d.fresh)
+            d.state_indices[:, 0].copy_(m.state_rows)
+            d.initial_state_indices.copy_(torch.where(m.starts > 0, m.state_rows, 0))
+            d.final_state_indices.copy_(m.state_rows)
+            d.num_tokens.copy_(m.live_counts[:1])
+            d.num_seqs.copy_(m.live_counts[1:])
         local = self.embedding.lookup()
         if self.vision_state is not None:
             self.vision_state.inject(m, local)
@@ -794,8 +848,8 @@ class PreparedDecoder:
             score=self.weights.output_res_score, norm=self.weights.norm, eps=eps, output_eps=eps)
         if self.scoring is not None:
             self.scoring()
-        torch.index_select(hidden, 0, m.sample_indices, out=self.scratch.hidden)
-        self.head(self.scratch.hidden)
+        torch.index_select(hidden, 0, m.sample_indices[:self.head_rows], out=self.scratch.hidden[:self.head_rows])
+        self.head(self.scratch.hidden[:self.head_rows])
 
     def _call_dual_wave(self, delta, mode, size, eps):
         """Interleave half-chunk (Wave A [0:H], Wave B [H:2H]) SM compute on comp_stream with PCIe DMA rings on main."""
@@ -972,30 +1026,47 @@ class PreparedDecoder:
             def run_exp_a(m_a=m_a):
                 m_a.phase_router()
                 m_a.phase_experts()
-            overlap(
-                lambda attn_red_b=attn_red_b, out_p1=out_p1: attn_red_b(out_p1),
-                run_exp_a,
-            )
-
-            def prep_moe_b(w=w, m_b=m_b):
-                res_b.mix(tot_b, mlp_mode, sources=mlp_sources, write=-1,
-                          score=w['mlp_res_score'], norm=w['post_attention_layernorm'],
-                          eps=eps, output_eps=eps, output=mlp_in[half:])
-                m_b.phase_down_pack(mlp_in[half:])
-            overlap(m_a.phase_expert_reduce, prep_moe_b)
-
-            def run_up_a_sh_b(m_a=m_a, m_b=m_b):
-                m_a.phase_up_combine(m_a.shared.down.output)
-                m_b.shared(mlp_in[half:])
-            overlap(m_b.phase_route_ring, run_up_a_sh_b)
-
             def run_exp_b(m_b=m_b):
                 m_b.phase_router()
                 m_b.phase_experts()
-            overlap(
-                lambda mlp_red_a=mlp_red_a, mlp_p0=mlp_p0: mlp_red_a(mlp_p0),
-                run_exp_b,
-            )
+            if getattr(m_b, '_side_down_ws', None) is not None and getattr(m_a, '_side_up_ws', None) is not None:
+                # Hide Wave B MoE prep + route ring inside the ~1 ms comm-idle tail of Wave A experts,
+                # and hide Wave A latent_up + shared add before mlp_red_a inside Wave B experts.
+                def comm_attn_b_and_route_b(attn_red_b=attn_red_b, out_p1=out_p1, w=w, m_b=m_b):
+                    attn_red_b(out_p1)
+                    res_b.mix(tot_b, mlp_mode, sources=mlp_sources, write=-1,
+                              score=w['mlp_res_score'], norm=w['post_attention_layernorm'],
+                              eps=eps, output_eps=eps, output=mlp_in[half:])
+                    m_b.phase_down_pack(mlp_in[half:], side_ws=m_b._side_down_ws)
+                    m_b.phase_route_ring()
+                overlap(comm_attn_b_and_route_b, run_exp_a)
+                overlap(m_a.phase_expert_reduce, lambda m_b=m_b: m_b.shared(mlp_in[half:]))
+                def comm_up_a_and_mlp_a(m_a=m_a, mlp_red_a=mlp_red_a, mlp_p0=mlp_p0):
+                    m_a.phase_up_combine(m_a.shared.down.output, side_ws=m_a._side_up_ws)
+                    mlp_red_a(mlp_p0)
+                overlap(comm_up_a_and_mlp_a, run_exp_b)
+            else:
+                overlap(
+                    lambda attn_red_b=attn_red_b, out_p1=out_p1: attn_red_b(out_p1),
+                    run_exp_a,
+                )
+
+                def prep_moe_b(w=w, m_b=m_b):
+                    res_b.mix(tot_b, mlp_mode, sources=mlp_sources, write=-1,
+                              score=w['mlp_res_score'], norm=w['post_attention_layernorm'],
+                              eps=eps, output_eps=eps, output=mlp_in[half:])
+                    m_b.phase_down_pack(mlp_in[half:])
+                overlap(m_a.phase_expert_reduce, prep_moe_b)
+
+                def run_up_a_sh_b(m_a=m_a, m_b=m_b):
+                    m_a.phase_up_combine(m_a.shared.down.output)
+                    m_b.shared(mlp_in[half:])
+                overlap(m_b.phase_route_ring, run_up_a_sh_b)
+
+                overlap(
+                    lambda mlp_red_a=mlp_red_a, mlp_p0=mlp_p0: mlp_red_a(mlp_p0),
+                    run_exp_b,
+                )
 
             has_next = index + 1 < n_layers
             if has_next:
