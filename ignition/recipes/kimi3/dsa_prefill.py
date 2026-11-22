@@ -298,6 +298,7 @@ class PreparedGatheredDSA:
                 )
 
         self.wave_attentions = None
+        self.project_halves = None
         if not self.partitioned:
             self.all_physical = zeros((rows, 2048), torch.int32)
             self.all_counts = zeros((rows,), torch.int32)
@@ -313,6 +314,12 @@ class PreparedGatheredDSA:
                 session=session, name=name + '.sparse_attention.full', workspace=workspace)
             if rows >= 2048 and rows % 2 == 0:
                 half = rows // 2
+                self.project_halves = (
+                    prepare_projection(residual[:half], weights["index_query"], self.index_query[:half].view(half, -1),
+                                       session=session, name=name + ".index_query.w0", workspace=workspace),
+                    prepare_projection(residual[half:], weights["index_query"], self.index_query[half:].view(half, -1),
+                                       session=session, name=name + ".index_query.w1", workspace=workspace),
+                )
                 self.half_offsets = torch.arange(half + 1, dtype=torch.int32, device=device)
                 half_caps = dense_mla.Caps(device=device, mode='decode', q_dtype=self.all_quantized.dtype,
                     kv_dtype=context.slab.dtype, num_q_heads=heads, max_total_q=half, max_batch=half,
@@ -344,9 +351,15 @@ class PreparedGatheredDSA:
                 self.physical, self.counts, self.offsets, caps=caps, scale=192 ** -0.5, session=session,
                 name=name + '.sparse_attention', workspace=workspace)
 
-    def _prepare_context_and_queries(self):
+    def run_project_half(self, wave: int):
+        half = self.rows // 2
+        sl = slice(0, half) if wave == 0 else slice(half, self.rows)
+        self.project_halves[wave](self.residual[sl])
+
+    def _prepare_context_and_queries(self, *, skip_project: bool = False):
         m, c = self.metadata, self.context
-        self.project(self.residual)
+        if not skip_project:
+            self.project(self.residual)
         self.window[0:1].zero_()
         self.window[1:].copy_(m.starts * (m.lengths > 0))
         pull_context(self.peers, m.page_table[0], self.window, c.slab.view(torch.int32), c.shards)
@@ -385,8 +398,8 @@ class PreparedGatheredDSA:
         self.active.copy_(self.lengths.max().reshape(1))
         self.selector()
 
-    def select_only(self):
-        self._prepare_context_and_queries()
+    def select_only(self, *, skip_project: bool = False):
+        self._prepare_context_and_queries(skip_project=skip_project)
         for sel in self.slice_selectors:
             sel()
 

@@ -267,6 +267,140 @@ class PreparedMLP:
         return self.down.output
 
 
+_FUSED_ROUTER_DOWN_CONTRACT = None
+
+
+@dataclass(frozen=True)
+class _FusedRouterDownQuery:
+    m: int
+    n_router: int
+    n_latent: int
+    in_k: int
+    pad_k: int
+    warps_per_row: int
+
+
+def _fused_router_down_contract():
+    global _FUSED_ROUTER_DOWN_CONTRACT
+    if _FUSED_ROUTER_DOWN_CONTRACT is None:
+        from ignition.components.native_operator import native_contract
+        _FUSED_ROUTER_DOWN_CONTRACT = native_contract(
+            component_id="flare.kimi3.fused_router_latent_down",
+            query_type=_FusedRouterDownQuery,
+            tactics=lambda _: (0,),
+            semantic_version=1,
+        )
+    return _FUSED_ROUTER_DOWN_CONTRACT
+
+
+@dataclass(frozen=True)
+class _FusedRouterDownState:
+    runner: object
+
+    def run(self, source, router_weight, latent_values, latent_scales, out_router, out_latent):
+        self.runner(source, router_weight, latent_values, latent_scales, out_router, out_latent)
+
+
+@torch.library.custom_op("flare::kimi3_fused_router_latent_down", mutates_args=("out_router", "out_latent"))
+def _fused_router_latent_down(
+    source: torch.Tensor,
+    router_weight: torch.Tensor,
+    latent_values: torch.Tensor,
+    latent_scales: torch.Tensor,
+    out_router: torch.Tensor,
+    out_latent: torch.Tensor,
+    plan_handle: int,
+) -> None:
+    from b12x.preparation.types import plan_from_handle, require_prepared
+
+    state = require_prepared(
+        plan_from_handle(plan_handle), "flare.kimi3.fused_router_latent_down", source.device
+    )
+    state.run(source, router_weight, latent_values, latent_scales, out_router, out_latent)
+
+
+@_fused_router_latent_down.register_fake
+def _fake_fused_router_latent_down(
+    source, router_weight, latent_values, latent_scales, out_router, out_latent, plan_handle
+) -> None:
+    pass
+
+
+class PreparedFusedRouterLatentDown:
+    """Single-launch decode GEMV fusing BF16 router [N_r, K] -> FP32 and MXFP8 latent_down [N_l, K] -> BF16."""
+
+    def __init__(self, source, router_weight, latent_weight, out_router, out_latent, *, session, name, warps_per_row=8):
+        from b12x._lib.compile_plan import attach_programs, load_programs
+        from b12x._lib.compile_pool import CompileJob
+        from b12x.gemm.blockscaled._a16 import _weight_parts, scale_storage
+        from b12x.preparation import PreparedCall
+        from ignition.components.native_operator import native_plan
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
+        from ignition.preparation.tuning import declare
+
+        values, scales, _, _ = _weight_parts(latent_weight)
+        scale_bytes = scale_storage(scales, latent_weight.out_features, latent_weight.padded_in_features, 32)
+        for tensor in (router_weight, values, scale_bytes, latent_weight.weight.scale_rows,
+                       latent_weight.weight.values_tiled):
+            if tensor is not None:
+                record_numeric_tensor(tensor)
+        self.router_weight = router_weight
+        self.latent_values = values
+        self.latent_scales = scale_bytes
+        self.out_router = out_router
+        self.out_latent = out_latent
+        m = int(source.shape[0])
+        n_router = int(router_weight.shape[0])
+        n_latent = int(latent_weight.out_features)
+        in_k = int(latent_weight.in_features)
+        pad_k = int(latent_weight.padded_in_features)
+        device = source.device
+        q = _FusedRouterDownQuery(
+            m=m, n_router=n_router, n_latent=n_latent, in_k=in_k, pad_k=pad_k,
+            warps_per_row=int(warps_per_row),
+        )
+
+        def _materialize(_tactic):
+            from b12x.gemm.blockscaled._mxfp8_a16_gemv import compile_fused_router_latent_down
+
+            runner = compile_fused_router_latent_down(
+                q.m, q.n_router, q.n_latent, q.in_k, q.pad_k, device.index, q.warps_per_row
+            )
+            load_programs(runner)
+            return attach_programs(_FusedRouterDownState(runner), runner)
+
+        self.plan = native_plan(
+            contract=_fused_router_down_contract(),
+            query=q,
+            device=device,
+            scratch_bytes=lambda _: 0,
+            compile_jobs=lambda _, __: (
+                CompileJob.create(
+                    "b12x.gemm.blockscaled._mxfp8_a16_gemv:compile_fused_router_latent_down",
+                    q.m, q.n_router, q.n_latent, q.in_k, q.pad_k,
+                    CompileJob.DEVICE_ORDINAL, q.warps_per_row,
+                ),
+            ),
+            materialize=_materialize,
+        )
+        declare(session, (self.plan.request(
+            name=name,
+            prepare_call=lambda state: PreparedCall(
+                run=lambda: state.run(
+                    source, router_weight, values, scale_bytes, out_router, out_latent
+                ),
+                owners=(source, router_weight, values, scale_bytes, out_router, out_latent),
+            ),
+        ),))
+
+    def __call__(self, source: torch.Tensor):
+        _fused_router_latent_down(
+            source, self.router_weight, self.latent_values, self.latent_scales,
+            self.out_router, self.out_latent, self.plan.handle,
+        )
+        return self.out_router, self.out_latent
+
+
 class PreparedLatentMoE:
     def __init__(self, weights, source, config, shard, *, runtime, router_runtime, coordinator, session, name, workspace, buffers, storage,
                  route_runtime=None, prefill_route_runtime=None, allocator=None, accumulation_buffers=None,
@@ -315,23 +449,58 @@ class PreparedLatentMoE:
             self.expert_reduce = reduction(self.expert_output, self.latent_sum, runtime=runtime,
                 coordinator=coordinator, session=session, name=name + ".expert_reduce", **reduction_args)
         local_logits = buffer("local_router", weights["router"].shape[0], torch.float32)
-        self.router_projection = UnquantizedProjection(source, weights["router"], local_logits, session=session, name=name + ".router")
         if "routes" not in buffers:
             buffers["routes"] = RouterScratch.allocate(tokens, device, experts=c["num_experts"], top_k=c["num_experts_per_token"])
         routes = buffers["routes"].rows(tokens)
         self.route_gather = None
         self.prefill_route_gather = None
-        if route_runtime is not None and tokens <= ROUTE_ROWS:
+        self.fused_router_down = None
+        from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
+        from ignition.components import sm103_projection
+        can_fuse_router_down = (
+            route_runtime is not None
+            and 1 <= tokens <= 4
+            and tokens <= ROUTE_ROWS
+            and not sm103_projection.is_sm103(device)
+            and isinstance(weights["router"], torch.Tensor)
+            and weights["router"].dtype == torch.bfloat16
+            and weights["router"].is_contiguous()
+            and isinstance(weights["latent_down_rows"], MXFP8LinearWeight)
+            and source.dtype == torch.bfloat16
+            and source.is_contiguous()
+            and source.data_ptr() % 16 == 0
+            and weights["router"].shape[1] == weights["latent_down_rows"].in_features
+            and weights["latent_down_rows"].in_features % 16 == 0
+            and weights["latent_down_rows"].padded_in_features % 32 == 0
+        )
+        if can_fuse_router_down:
+            self.router_projection = None
+            self.down = None
+            local_down = buffer("local_down", local_latent)
+            self.down_output = local_down
+            self.fused_router_down = PreparedFusedRouterLatentDown(
+                source, weights["router"], weights["latent_down_rows"],
+                local_logits, local_down, session=session, name=name + ".router_latent_down",
+            )
+            self.route_gather = PreparedRouteGather(local_down, local_logits, weights["correction"],
+                self.latent, routes.weights, routes.ids, runtime=route_runtime, session=session,
+                coordinator=coordinator, name=name + ".route_gather",
+                buffers=buffers.setdefault("route_gather_transport", {}), allocator=allocator,
+                gather_runtime=route_gather_runtime)
+        elif route_runtime is not None and tokens <= ROUTE_ROWS:
             # Decode rows gather row-sharded latent and router shards and select experts in one exchange.
+            self.router_projection = UnquantizedProjection(source, weights["router"], local_logits, session=session, name=name + ".router")
             self.down = prepare_projection(source, weights["latent_down_rows"],
                 buffer("local_down", local_latent), session=session, name=name + ".latent_down_rows",
                 workspace=workspace)
+            self.down_output = self.down.output
             self.route_gather = PreparedRouteGather(self.down.output, local_logits, weights["correction"],
                 self.latent, routes.weights, routes.ids, runtime=route_runtime, session=session,
                 coordinator=coordinator, name=name + ".route_gather",
                 buffers=buffers.setdefault("route_gather_transport", {}), allocator=allocator,
                 gather_runtime=route_gather_runtime)
         else:
+            self.router_projection = UnquantizedProjection(source, weights["router"], local_logits, session=session, name=name + ".router")
             logits = buffer("router", c["num_experts"], torch.float32)
             self.router_logits = logits
             if prefill_route_runtime is not None:
@@ -340,6 +509,7 @@ class PreparedLatentMoE:
                 self.down = prepare_projection(source, weights["latent_down_rows"],
                     buffer("local_down", local_latent), session=session,
                     name=name + ".latent_down_rows", workspace=workspace)
+                self.down_output = self.down.output
                 self.prefill_route_gather = PreparedLatentShardGather(self.down.output, local_logits,
                     self.latent, logits, runtime=prefill_route_runtime, session=session,
                     coordinator=coordinator, name=name + ".latent_router_gather",
@@ -348,6 +518,7 @@ class PreparedLatentMoE:
             else:
                 self.down = prepare_projection(self.source, weights["latent_down"], buffer("down", latent),
                     session=session, name=name + ".latent_down", workspace=workspace)
+                self.down_output = self.down.output
                 self.down_reduce = reduction(self.down.output, self.latent, runtime=runtime,
                     coordinator=coordinator, session=session, name=name + ".down_reduce", **reduction_args)
                 local_experts = local_logits.shape[1]
@@ -365,10 +536,14 @@ class PreparedLatentMoE:
         self.experts = PreparedRoutedExperts(self.latent, weights["experts"], routes.ids, routes.weights,
             self.expert_output, workspace=workspace, session=session, name=name + ".experts")
         # Gathered routing and routed experts have independent operands and scratch from the shared expert branch.
+        routed_plans = (
+            (self.fused_router_down.plan, self.experts.plan, self.up.plan)
+            if self.fused_router_down is not None
+            else (self.router_projection.plan, self.down.plan, self.experts.plan, self.up.plan)
+        )
         self.shared = PreparedMLP(weights["shared"], source, session=session, name=name + ".shared",
                                   buffers=buffers.setdefault("shared", {}), allocator=allocator,
-                                  workspace=workspace, parallel_plans=(self.router_projection.plan, self.down.plan,
-                                      self.experts.plan, self.up.plan)
+                                  workspace=workspace, parallel_plans=routed_plans
                                   if concurrent_shared and (self.route_gather is not None or self.prefill_route_gather is not None) else ())
 
     def phase_down_pack(self, source, *, side_ws=None):
@@ -393,26 +568,28 @@ class PreparedLatentMoE:
             rms_norm_columns(self.latent_sum, self.latent_norm, self.up_input, self.eps, begin=self.latent_begin)
 
     def phase_up_combine(self, shared_out, *, side_ws=None):
-        self.up(self.up_input, workspace=side_ws)
-        self.output.add_(shared_out)
-        return self.output
+        return self.up(self.up_input, workspace=side_ws, addend=shared_out)
 
     def __call__(self, source, *, defer_shared_add: bool = False):
         two_stage = self.shared.concurrent and self.prefill_route_gather is not None
         if self.shared.concurrent and not two_stage:
             self.shared.start(source)
-        logits = self.router_projection(source)
         prezeroed = False
         if self.route_gather is not None:
-            self.down(source)
+            if self.fused_router_down is not None:
+                self.fused_router_down(source)
+            else:
+                self.router_projection(source)
+                self.down(source)
             kw = self.experts.kernel_workspace
-            if self.shared.concurrent and not two_stage and kw is not None:
-                _zero_moe_workspace(self.down.output, kw, self.shared.stream_handle)
+            if self.shared.concurrent and kw is not None:
+                _zero_moe_workspace(self.down_output, kw, self.shared.stream_handle)
                 prezeroed = True
             self.route_gather()
-            if prezeroed:
+            if two_stage or prezeroed:
                 self.shared.join_stage1(source, self.latent)
         elif self.prefill_route_gather is not None:
+            self.router_projection(source)
             self.down(source)
             if two_stage:
                 # Stage 1 (gate_up + SiTU) runs on the low-priority overlap stream concurrently with
@@ -423,6 +600,7 @@ class PreparedLatentMoE:
             if two_stage:
                 self.shared.join_stage1(source, self.latent)
         else:
+            logits = self.router_projection(source)
             self.router_input[:, :logits.shape[1]].copy_(logits)
             self.router_gather(self.router_input.view(torch.bfloat16))
             self.router_output.copy_(self.router_columns)
@@ -437,15 +615,18 @@ class PreparedLatentMoE:
             self.down_reduce(self.down(self.source))
         routed = self.experts(skip_workspace_zero=True) if prezeroed else self.experts()
         if two_stage:
-            # Stage 2 (shared down projection) runs concurrently with the copy-engine expert reduction.
+            # Stage 2 (shared down projection) runs concurrently with expert reduction.
             self.shared.start_stage2(routed)
         if getattr(self, 'expert_reduce_norm', None) is not None:
             self.expert_reduce_norm(routed)
         else:
             self.expert_reduce(routed)
             rms_norm_columns(self.latent_sum, self.latent_norm, self.up_input, self.eps, begin=self.latent_begin)
+        if not defer_shared_add and prezeroed and not two_stage:
+            self.up(self.up_input, addend=self.shared.down.output)
+            return self.output
         self.up(self.up_input)
-        if prezeroed:
+        if prezeroed and not two_stage:
             shared = self.shared.down.output
         else:
             shared = self.shared.finish(source, self.output) if self.shared.concurrent else self.shared(source)
@@ -835,7 +1016,7 @@ class PreparedDecoder:
             hidden = self.residual.mix(attended, REPLACE if boundary else ADD, sources=committed + boundary, write=-1,
                 score=w["mlp_res_score"], norm=w["post_attention_layernorm"], eps=eps, output_eps=eps,
                 output=self.mlp_input)
-            if isinstance(mlp, PreparedLatentMoE) and getattr(reduce, "supports_addend", False):
+            if isinstance(mlp, PreparedLatentMoE) and getattr(reduce, "has_fused_addend", False):
                 routed_out, shared_out = mlp(hidden, defer_shared_add=True)
                 delta, mode = reduce(routed_out, addend=shared_out), ADD
             else:
@@ -887,21 +1068,36 @@ class PreparedDecoder:
         tot_b = self.dual_total_w1[:half]
         n_layers = len(self.dual_layers)
 
-        def on_comp(fn):
+        if self.owned_prefill is None:
             comp.wait_stream(main)
-            with torch.cuda.stream(comp):
-                fn()
-            main.wait_stream(comp)
 
-        def overlap(comm_fn, comp_fn):
-            comm.wait_stream(main)
-            comp.wait_stream(main)
-            with torch.cuda.stream(comm):
-                comm_fn()
-            with torch.cuda.stream(comp):
-                comp_fn()
-            main.wait_stream(comm)
-            main.wait_stream(comp)
+            def on_comp(fn):
+                with torch.cuda.stream(comp):
+                    fn()
+
+            def overlap(comm_fn, comp_fn):
+                comm.wait_stream(comp)
+                with torch.cuda.stream(comm):
+                    comm_fn()
+                with torch.cuda.stream(comp):
+                    comp_fn()
+                comp.wait_stream(comm)
+        else:
+            def on_comp(fn):
+                comp.wait_stream(main)
+                with torch.cuda.stream(comp):
+                    fn()
+                main.wait_stream(comp)
+
+            def overlap(comm_fn, comp_fn):
+                comm.wait_stream(main)
+                comp.wait_stream(main)
+                with torch.cuda.stream(comm):
+                    comm_fn()
+                with torch.cuda.stream(comp):
+                    comp_fn()
+                main.wait_stream(comm)
+                main.wait_stream(comp)
 
         def attn_mix_kwargs(idx, w, wave):
             committed, boundary = -(-idx // size), idx % size == 0
@@ -927,6 +1123,7 @@ class PreparedDecoder:
         delta_a, delta_b = delta[:half], delta[half:]
         mix_a_done = False
         kda_a_done = False
+        dsa_a_done = False
         mix_b_done = False
         for index, (w, kind, attention, mlp_spec, attn_red_a, attn_red_b, mlp_red_a, mlp_red_b) in enumerate(self.dual_layers):
             committed, boundary = -(-index // size), index % size == 0
@@ -942,7 +1139,7 @@ class PreparedDecoder:
                     mlp_a, mlp_b, tot_a, tot_b, res_a, res_b, REPLACE if boundary else ADD,
                     committed + boundary, eps, overlap, on_comp)
                 delta_a, delta_b, mode = res_a.prefix, res_b.prefix, KEEP
-                mix_a_done = mix_b_done = kda_a_done = False
+                mix_a_done = mix_b_done = kda_a_done = dsa_a_done = False
                 continue
             if kind == 'kda':
                 kda_a, kda_b = attention[:2]
@@ -957,18 +1154,37 @@ class PreparedDecoder:
                     run_kda_wave_b,
                 )
             elif attention.can_split_sparse:
-                if not mix_b_done:
-                    on_comp(lambda w=w, index=index, db=delta_b, md=mode: res_b.mix(db, md, **attn_mix_kwargs(index, w, 1)))
-                attention.prepare_sparse_dual(attn_in, overlap_fn=overlap, on_comp_fn=on_comp)
-                on_comp(lambda attention=attention: attention.run_sparse_out_half(0))
-                overlap(
-                    lambda attn_red_a=attn_red_a, out_p0=out_p0: attn_red_a(out_p0),
-                    lambda attention=attention: attention.run_sparse_out_half(1),
+                mix_b_cb = (None if mix_b_done else
+                            (lambda w=w, index=index, db=delta_b, md=mode:
+                             res_b.mix(db, md, **attn_mix_kwargs(index, w, 1))))
+                attention.prepare_sparse_dual(
+                    attn_in, overlap_fn=overlap, on_comp_fn=on_comp,
+                    latent_a_done=dsa_a_done, mix_b_fn=mix_b_cb,
                 )
+                if attention.pcp is not None:
+                    on_comp(lambda attention=attention: attention.pcp_compute_and_pack(0))
+                    overlap(
+                        lambda attention=attention: attention.pcp_send_and_sync(0),
+                        lambda attention=attention: attention.pcp_compute_and_pack(1),
+                    )
+                    overlap(
+                        lambda attention=attention: attention.pcp_send_and_sync(1),
+                        lambda attention=attention: attention.pcp_unpack_and_out(0),
+                    )
+                    overlap(
+                        lambda attn_red_a=attn_red_a, out_p0=out_p0: attn_red_a(out_p0),
+                        lambda attention=attention: attention.pcp_unpack_and_out(1),
+                    )
+                else:
+                    on_comp(lambda attention=attention: attention.run_sparse_out_half(0))
+                    overlap(
+                        lambda attn_red_a=attn_red_a, out_p0=out_p0: attn_red_a(out_p0),
+                        lambda attention=attention: attention.run_sparse_out_half(1),
+                    )
             else:
                 if not mix_b_done:
                     on_comp(lambda w=w, index=index, db=delta_b, md=mode: res_b.mix(db, md, **attn_mix_kwargs(index, w, 1)))
-                attention.pre_output(attn_in)
+                on_comp(lambda attention=attention: attention.pre_output(attn_in))
                 on_comp(lambda attention=attention: attention.run_out_half(0))
                 overlap(
                     lambda attn_red_a=attn_red_a, out_p0=out_p0: attn_red_a(out_p0),
@@ -1010,6 +1226,7 @@ class PreparedDecoder:
                 delta_a, delta_b, mode = tot_a, tot_b, ADD
                 mix_a_done = True
                 kda_a_done = nkind == 'kda' and self.owned_prefill is None
+                dsa_a_done = False
                 mix_b_done = False
                 continue
 
@@ -1085,13 +1302,24 @@ class PreparedDecoder:
                     lambda nkda_a=nattn[0]: nkda_a(attn_in[:half]),
                 )
                 kda_a_done = True
+                dsa_a_done = False
+            elif has_next and getattr(nattn, 'can_split_latent_overlap', False):
+                overlap(
+                    lambda mlp_red_b=mlp_red_b, mlp_p1=mlp_p1: mlp_red_b(mlp_p1),
+                    lambda nattn=nattn: nattn.run_latent_gate_half(0, attn_in[:half]),
+                )
+                kda_a_done = False
+                dsa_a_done = True
             else:
                 overlap(lambda mlp_red_b=mlp_red_b, mlp_p1=mlp_p1: mlp_red_b(mlp_p1), lambda: None)
                 kda_a_done = False
+                dsa_a_done = False
             delta_a, delta_b, mode = tot_a, tot_b, ADD
             mix_a_done = has_next
             mix_b_done = False
 
+        if self.owned_prefill is None:
+            main.wait_stream(comp)
         final_sources = -(-n_layers // size)
         res_a.mix(delta_a, mode, sources=final_sources, write=-1,
                   score=self.weights.output_res_score, norm=self.weights.norm, eps=eps, output_eps=eps)

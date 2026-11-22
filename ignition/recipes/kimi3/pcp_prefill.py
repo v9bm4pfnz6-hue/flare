@@ -82,43 +82,88 @@ def pcp_scratch_views(query, absorbed, selection_table, owned_rows, *, auxiliary
 
 
 class HeadPackets(SharedPeerRows):
-    """One receive segment per sender. The stream-ordered ready gather joins device DMA nodes."""
+    """Double-buffered receive banks per sender; stream-ordered ready gather joins device DMA nodes."""
 
     def __init__(self, group, device, *, rows, ipc, side_mode=None):
-        super().__init__(group, device, rows=rows + (2 if side_mode else 0), row_bytes=11 * 128 * 2, ipc=ipc)
+        super().__init__(group, device, rows=2 * rows + (2 if side_mode else 0), row_bytes=11 * 128 * 2, ipc=ipc)
         self.side = None
         if side_mode:
             from types import SimpleNamespace
-            tail = self.staging[rows:]
-            self.staging = self.staging[:rows]
+            tail = self.staging[2 * rows:]
+            self.staging = self.staging[:2 * rows]
             self.side = SimpleNamespace(world=self.world, staging=tail, ready=self.ready, ordered=side_mode=="ordered",
                                         peers=[p+self.staging.nbytes for p in self.peers])
         self.global_rows = rows
+        self.bank_rows = rows
+        self.bank_bytes = rows * 11 * 128 * 2
+        self._bank_cursor = 0
+        self.cross_stream = torch.cuda.Stream(device=device, priority=-1) if device.type == "cuda" else None
         self.handle = next(_HANDLES)
         _PACKETS[self.handle] = self
+
+    def next_bank(self) -> int:
+        bank = self._bank_cursor & 1
+        self._bank_cursor += 1
+        return bank
 
     def close(self):
         super().close()
         _PACKETS.pop(self.handle, None)
 
 
+_SIDE_A_TP9 = (0, 1, 2, 3, 8)
+_SIDE_B_TP9 = (4, 5, 6, 7)
+
+
 @torch.library.custom_op("flare::kimi_pcp_packets", mutates_args=("local_receive",))
-def _send_packets(packed: torch.Tensor, local_receive: torch.Tensor, handle: int, wave: int) -> None:
+def _send_packets(packed: torch.Tensor, local_receive: torch.Tensor, handle: int, wave: int, bank: int) -> None:
     channel = _PACKETS[handle]
     world, rows, width = packed.shape
     half = rows // 2
     row_bytes = width * packed.element_size()
-    dst_offset = (channel.owner * rows + wave * half) * row_bytes
-    stream = torch.cuda.current_stream(packed.device).cuda_stream
+    chunk_bytes = half * row_bytes
+    dst_offset = bank * channel.bank_bytes + (channel.owner * rows + wave * half) * row_bytes
+    main_stream = torch.cuda.current_stream(packed.device)
+    main_h = main_stream.cuda_stream
+    if world == 9 and channel.cross_stream is not None:
+        owner = channel.owner
+        on_a = owner in _SIDE_A_TP9
+        own_side = _SIDE_A_TP9 if on_a else _SIDE_B_TP9
+        other_side = _SIDE_B_TP9 if on_a else _SIDE_A_TP9
+        own_idx = own_side.index(owner)
+        # Stagger cross-switch cascade destinations across ranks so no two ranks collide on the same target GPU,
+        # while concurrently pushing local/intra-switch copies on main_stream.
+        rot_other = own_idx % len(other_side)
+        cross_dests = other_side[rot_other:] + other_side[:rot_other]
+        local_dests = [owner]
+        if owner < 8 and (owner ^ 1) in own_side:
+            local_dests.append(owner ^ 1)
+        for step in range(1, len(own_side)):
+            cand = own_side[(own_idx + step) % len(own_side)]
+            if cand not in local_dests:
+                local_dests.append(cand)
+        cross = channel.cross_stream
+        cross.wait_stream(main_stream)
+        cross_h = cross.cuda_stream
+        for dest in cross_dests:
+            src_offset = (dest * rows + wave * half) * row_bytes
+            channel.ipc.cudaMemcpyAsync(channel.peers[dest] + dst_offset, packed.data_ptr() + src_offset,
+                                        chunk_bytes, cross_h)
+        for dest in local_dests:
+            src_offset = (dest * rows + wave * half) * row_bytes
+            channel.ipc.cudaMemcpyAsync(channel.peers[dest] + dst_offset, packed.data_ptr() + src_offset,
+                                        chunk_bytes, main_h)
+        main_stream.wait_stream(cross)
+        return
     for step in range(world):
         dest = (channel.owner + step) % world
         src_offset = (dest * rows + wave * half) * row_bytes
         channel.ipc.cudaMemcpyAsync(channel.peers[dest] + dst_offset, packed.data_ptr() + src_offset,
-                                    half * row_bytes, stream)
+                                    chunk_bytes, main_h)
 
 
 @_send_packets.register_fake
-def _fake_send_packets(packed, local_receive, handle, wave):
+def _fake_send_packets(packed, local_receive, handle, wave, bank):
     pass
 
 
@@ -141,7 +186,10 @@ class PreparedPcpAttention:
         self.physical, self.counts = sparse.all_physical[:self.rows], sparse.all_counts[:self.rows]
         self.expanded_flat = mla.expanded
         self.output = mla.expanded.view(self.rows, self.world, 11 * 128) if self.exact_rows else None
-        self.receive = self.channel.staging[:self.world * self.rows].view(torch.bfloat16).view(self.world, self.rows, 11 * 128)
+        self.bank = self.channel.next_bank()
+        bank_start = self.bank * self.channel.bank_rows
+        self.receive = (self.channel.staging[bank_start:bank_start + self.world * self.rows]
+                        .view(torch.bfloat16).view(self.world, self.rows, 11 * 128))
         device = self.norm.device
 
         def auxiliary(key, shape, dtype):
@@ -203,7 +251,7 @@ class PreparedPcpAttention:
         self.absorb(self.query[:, :, :128].transpose(0, 1))
         self.absorbed[:, :, 512:].copy_(self.query[:, :, 128:])
 
-    def attend_and_return(self, wave):
+    def compute_and_pack(self, wave):
         first = wave * self.half
         sl = slice(first, first + self.half)
         width = 96 * RECORD_BYTES
@@ -217,14 +265,23 @@ class PreparedPcpAttention:
         cols = self.packed.shape[2]
         _launch(_pack_heads, (self.world * self.half, triton.cdiv(cols, 512)),
                 (self.expanded, self.packed, first, self.half), ROWS=self.rows, COLS=cols, BLOCK=512, num_warps=4)
-        _send_packets(self.packed, self.receive, self.channel.handle, wave)
+
+    def send_and_sync(self, wave):
+        _send_packets(self.packed, self.receive, self.channel.handle, wave, self.bank)
         self.ready(self.flag)
+
+    def unpack_wave(self, wave):
+        first = wave * self.half
+        sl = slice(first, first + self.half)
+        cols = self.packed.shape[2]
         if self.exact_rows:
             self.output[sl].copy_(self.receive[:, sl].transpose(0, 1))
         else:
             _launch(_unpack_heads_out, (self.world * self.half, triton.cdiv(cols, 512)),
                     (self.receive, self.expanded_flat, first, self.half),
                     ROWS=self.rows, TOTAL_TOKENS=self.total_tokens, COLS=cols, BLOCK=512, num_warps=4)
-        if wave == 1:
-            # All readers must finish before any rank reuses this channel for the next DSA layer.
-            self.ready(self.flag)
+
+    def attend_and_return(self, wave):
+        self.compute_and_pack(wave)
+        self.send_and_sync(wave)
+        self.unpack_wave(wave)

@@ -9,7 +9,11 @@ import triton
 import triton.language as tl
 
 from b12x.comm.pcie.side_prefill import SidePipeline, ROWS, WIDTH, WORLD
-from b12x.gemm.blockscaled._dequant import _dequantize_mxfp8, DEQUANT_BLOCK_K
+from b12x.gemm.blockscaled._dequant import (
+    DEQUANT_BLOCK_G,
+    DEQUANT_BLOCK_M,
+    _dequantize_mxfp8_2d,
+)
 from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
 from b12x.quantization.mxfp8 import dense_scale_storage
 from ignition.components.collectives import PreparedAllGather
@@ -106,8 +110,21 @@ class Matrix:
             return self.value
         size = self.out_dim * self.padded_in
         out = work[:size].view(self.out_dim, self.padded_in)
-        _dequantize_mxfp8[(self.out_dim, triton.cdiv(self.padded_in, DEQUANT_BLOCK_K))](
-            self.value, self.scale, out, K=self.padded_in, BLOCK_K=DEQUANT_BLOCK_K
+        _dequantize_mxfp8_2d[
+            (
+                triton.cdiv(self.out_dim, DEQUANT_BLOCK_M),
+                triton.cdiv(self.padded_in // 32, DEQUANT_BLOCK_G),
+            )
+        ](
+            self.value,
+            self.scale,
+            out,
+            N=self.out_dim,
+            IN_K=self.padded_in,
+            PAD_K=self.padded_in,
+            BLOCK_M=DEQUANT_BLOCK_M,
+            BLOCK_G=DEQUANT_BLOCK_G,
+            num_warps=4,
         )
         return out
 

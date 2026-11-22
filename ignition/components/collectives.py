@@ -325,6 +325,10 @@ class PreparedAllReduce:
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
 
+    @property
+    def has_fused_addend(self) -> bool:
+        return bool(self.supports_addend and self._add_runner is not None)
+
     def _run_add(self, source, addend, output):
         if self._add_runner is not None:
             self._add_runner(source, addend, output)
@@ -406,29 +410,41 @@ class PreparedChunkedAllGather:
     def __init__(self, source, output, *, runtime, session, coordinator, name):
         rows = source.shape[0]
         world = 1 if runtime is None else runtime.world_size
-        gathered = output
-        if source.shape[1] * world > output.shape[1]:
-            gathered = torch.empty((rows, source.shape[1] * world), dtype=output.dtype, device=output.device)
         step = rows if runtime is None or _roce(runtime) else max(1, min(rows, runtime.max_batch_size))
         self.bounds = [(start, min(start + step, rows)) for start in range(0, rows, step)]
-        self.parts = [PreparedAllGather(source[begin:end], gathered[begin:end], runtime=runtime, session=session,
-                                        coordinator=coordinator, name=name if len(self.bounds) == 1 else f"{name}.{index}")
-                      for index, (begin, end) in enumerate(self.bounds)]
+        if source.shape[1] * world > output.shape[1]:
+            gathered = torch.empty((step, source.shape[1] * world), dtype=output.dtype, device=output.device)
+            self.parts = [PreparedAllGather(source[begin:end], gathered[:end - begin], runtime=runtime, session=session,
+                                            coordinator=coordinator, name=name if len(self.bounds) == 1 else f"{name}.{index}")
+                          for index, (begin, end) in enumerate(self.bounds)]
+        else:
+            gathered = output
+            self.parts = [PreparedAllGather(source[begin:end], gathered[begin:end], runtime=runtime, session=session,
+                                            coordinator=coordinator, name=name if len(self.bounds) == 1 else f"{name}.{index}")
+                          for index, (begin, end) in enumerate(self.bounds)]
         self.output, self.gathered = output, gathered
 
     def __call__(self, source):
-        for (begin, end), part in zip(self.bounds, self.parts, strict=True):
-            part(source[begin:end])
-        if self.gathered is not self.output:
-            self.output.copy_(self.gathered[:, :self.output.shape[1]])
+        if self.gathered is self.output:
+            for (begin, end), part in zip(self.bounds, self.parts, strict=True):
+                part(source[begin:end])
+        else:
+            width = self.output.shape[1]
+            for (begin, end), part in zip(self.bounds, self.parts, strict=True):
+                part(source[begin:end])
+                self.output[begin:end].copy_(self.gathered[:end - begin, :width])
         return self.output
 
     def run_eager(self, source):
         """Gather on the current stream from inside another eager operation."""
-        for (begin, end), part in zip(self.bounds, self.parts, strict=True):
-            part.run_eager(source[begin:end])
-        if self.gathered is not self.output:
-            self.output.copy_(self.gathered[:, :self.output.shape[1]])
+        if self.gathered is self.output:
+            for (begin, end), part in zip(self.bounds, self.parts, strict=True):
+                part.run_eager(source[begin:end])
+        else:
+            width = self.output.shape[1]
+            for (begin, end), part in zip(self.bounds, self.parts, strict=True):
+                part.run_eager(source[begin:end])
+                self.output[begin:end].copy_(self.gathered[:end - begin, :width])
         return self.output
 
 
@@ -469,6 +485,10 @@ class PreparedChunkedAllReduce:
                       for index, (begin, end) in enumerate(self.bounds)]
         self.supports_addend = all(part.supports_addend or part.single for part in self.parts)
         self.output = output
+
+    @property
+    def has_fused_addend(self) -> bool:
+        return all(part.has_fused_addend or part.single for part in self.parts)
 
     def __call__(self, source, addend=None):
         if addend is None:

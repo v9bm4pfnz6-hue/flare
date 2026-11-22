@@ -94,6 +94,131 @@ def _mix(Prefix, Delta, Blocks, Score, Norm, Output, Mixture, MixtureCount, pref
 
 
 @triton.jit
+def _mix_prefill(
+    Prefix, Delta, Blocks, Score, Norm, Output, Mixture, MixtureCount,
+    prefix_stride, delta_stride, block_row_stride, block_stride, output_stride, mixture_stride,
+    eps, output_eps, HIDDEN: tl.constexpr, SOURCES: tl.constexpr, WRITE: tl.constexpr,
+    DELTA: tl.constexpr, MIXTURE: tl.constexpr, COMPACT_MIXTURE: tl.constexpr,
+    ROWS: tl.constexpr, SUB_ROWS: tl.constexpr, ROW_OFFSET: tl.constexpr, MIXTURE_ROWS: tl.constexpr,
+    MIXTURE_WINDOW: tl.constexpr, MIXTURE_ALIGNMENT: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """Zero-spill prefill AttnRes: TILE=1 online softmax + register-cached running sum (no Prefix re-read)."""
+    row = tl.program_id(0).to(tl.int64)
+    columns = tl.arange(0, BLOCK)
+    valid = columns < HIDDEN
+    current = tl.load(Prefix + row * prefix_stride + columns, valid, other=0.)
+    if DELTA == 1:
+        delta = tl.load(Delta + row * delta_stride + columns, valid, other=0.)
+        current = (current.to(tl.float32) + delta.to(tl.float32)).to(Prefix.dtype.element_ty)
+    elif DELTA == 2:
+        current = tl.load(Delta + row * delta_stride + columns, valid, other=0.)
+    if DELTA != 0:
+        tl.store(Prefix + row * prefix_stride + columns, current, valid)
+    if WRITE >= 0:
+        tl.store(Blocks + row * block_row_stride + WRITE * block_stride + columns, current, valid)
+    if SOURCES == 0:
+        mixed = current.to(tl.float32)
+    else:
+        weight = tl.load(Score + columns, valid, other=0.).to(tl.float32)
+        maximum = tl.full((), float("-inf"), tl.float32)
+        total = tl.zeros((), tl.float32)
+        accumulated = tl.zeros((BLOCK,), tl.float32)
+        for s in tl.static_range(SOURCES):
+            v = tl.load(Blocks + row * block_row_stride + s * block_stride + columns, valid, other=0.).to(tl.float32)
+            scale = tl.rsqrt(tl.sum(v * v, axis=0) / HIDDEN + eps)
+            score = tl.sum(v * weight, axis=0) * scale
+            peak = tl.maximum(maximum, score)
+            rescale = tl.exp(maximum - peak)
+            e = tl.exp(score - peak)
+            total = total * rescale + e
+            accumulated = accumulated * rescale + e * v
+            maximum = peak
+        v = current.to(tl.float32)
+        scale = tl.rsqrt(tl.sum(v * v, axis=0) / HIDDEN + eps)
+        score = tl.sum(v * weight, axis=0) * scale
+        peak = tl.maximum(maximum, score)
+        rescale = tl.exp(maximum - peak)
+        e = tl.exp(score - peak)
+        total = total * rescale + e
+        accumulated = accumulated * rescale + e * v
+        mixed = (accumulated / total).to(Prefix.dtype.element_ty).to(tl.float32)
+    if MIXTURE:
+        if COMPACT_MIXTURE:
+            count = tl.load(MixtureCount).to(tl.int64)
+            origin = tl.maximum(count - MIXTURE_WINDOW, 0) // MIXTURE_ALIGNMENT * MIXTURE_ALIGNMENT
+            global_row = ROW_OFFSET + row
+            destination = global_row - origin
+            retained = (destination >= 0) & (destination < MIXTURE_ROWS)
+            values = tl.where(global_row < count, mixed, 0).to(Mixture.dtype.element_ty)
+            tl.store(Mixture + destination * mixture_stride + columns, values, valid & retained)
+            if ROW_OFFSET == 0:
+                pad_r = row
+                while pad_r < MIXTURE_ROWS:
+                    padding = origin + pad_r >= ROWS
+                    tl.store(Mixture + pad_r * mixture_stride + columns, 0., valid & padding)
+                    pad_r += SUB_ROWS
+        else:
+            tl.store(Mixture + row * mixture_stride + columns, mixed.to(Mixture.dtype.element_ty), valid)
+    normalized = (mixed * tl.rsqrt(tl.sum(mixed * mixed) / HIDDEN + output_eps)).to(Prefix.dtype.element_ty)
+    output = tl.load(Norm + columns, valid, other=0.).to(tl.float32) * normalized.to(tl.float32)
+    tl.store(Output + row * output_stride + columns, output.to(Output.dtype.element_ty), valid)
+
+
+@triton.jit
+def _mix_prefill_persistent(
+    Prefix, Delta, Blocks, Score, Norm, Output,
+    prefix_stride, delta_stride, block_row_stride, block_stride, output_stride,
+    eps, output_eps, HIDDEN: tl.constexpr, SOURCES: tl.constexpr, WRITE: tl.constexpr,
+    DELTA: tl.constexpr, SUB_ROWS: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """Persistent SM-capped prefill AttnRes (grid=168 leaves 20 SMs free for concurrent comm stream)."""
+    pid = tl.program_id(0).to(tl.int64)
+    grid = tl.num_programs(0).to(tl.int64)
+    columns = tl.arange(0, BLOCK)
+    valid = columns < HIDDEN
+    weight = tl.load(Score + columns, valid, other=0.).to(tl.float32)
+    norm_w = tl.load(Norm + columns, valid, other=0.).to(tl.float32)
+    row = pid
+    while row < SUB_ROWS:
+        current = tl.load(Prefix + row * prefix_stride + columns, valid, other=0.)
+        if DELTA == 1:
+            delta = tl.load(Delta + row * delta_stride + columns, valid, other=0.)
+            current = (current.to(tl.float32) + delta.to(tl.float32)).to(Prefix.dtype.element_ty)
+        elif DELTA == 2:
+            current = tl.load(Delta + row * delta_stride + columns, valid, other=0.)
+        if DELTA != 0:
+            tl.store(Prefix + row * prefix_stride + columns, current, valid)
+        if WRITE >= 0:
+            tl.store(Blocks + row * block_row_stride + WRITE * block_stride + columns, current, valid)
+        maximum = tl.full((), float("-inf"), tl.float32)
+        total = tl.zeros((), tl.float32)
+        accumulated = tl.zeros((BLOCK,), tl.float32)
+        for s in tl.static_range(SOURCES):
+            v = tl.load(Blocks + row * block_row_stride + s * block_stride + columns, valid, other=0.).to(tl.float32)
+            scale = tl.rsqrt(tl.sum(v * v, axis=0) / HIDDEN + eps)
+            score = tl.sum(v * weight, axis=0) * scale
+            peak = tl.maximum(maximum, score)
+            rescale = tl.exp(maximum - peak)
+            e = tl.exp(score - peak)
+            total = total * rescale + e
+            accumulated = accumulated * rescale + e * v
+            maximum = peak
+        v = current.to(tl.float32)
+        scale = tl.rsqrt(tl.sum(v * v, axis=0) / HIDDEN + eps)
+        score = tl.sum(v * weight, axis=0) * scale
+        peak = tl.maximum(maximum, score)
+        rescale = tl.exp(maximum - peak)
+        e = tl.exp(score - peak)
+        total = total * rescale + e
+        accumulated = accumulated * rescale + e * v
+        mixed = (accumulated / total).to(Prefix.dtype.element_ty).to(tl.float32)
+        normalized = (mixed * tl.rsqrt(tl.sum(mixed * mixed) / HIDDEN + output_eps)).to(Prefix.dtype.element_ty)
+        output = norm_w * normalized.to(tl.float32)
+        tl.store(Output + row * output_stride + columns, output.to(Output.dtype.element_ty), valid)
+        row += grid
+
+
+@triton.jit
 def _publish(Slots, values, tag, mask):
     # A partial and its call tag share one 64-bit word, so a reader that sees the tag sees the value.
     bits = values.to(tl.int32, bitcast=True).to(tl.int64) & 0xFFFFFFFF
@@ -267,6 +392,26 @@ class ResidualStream:
                 rows, 0 if mixture is None else mixture.shape[0], mixture_window or 0, mixture_alignment,
                 chunk, triton.cdiv(hidden, chunk), tile, triton.next_power_of_2(sources + 1), SPLIT_CHUNKS, SPLIT_STRIDE,
                 num_warps=split_warps)
+            return output
+        if rows >= 1024 and sources >= 4 and mixture is None:
+            torch.library.wrap_triton(_mix_prefill_persistent)[(168,)](
+                self.prefix, delta, self.blocks, score, norm, output,
+                self.prefix.stride(0), delta.stride(0), self.blocks.stride(0), self.blocks.stride(1),
+                output.stride(0), float(eps), float(output_eps),
+                hidden, sources, write, mode, rows, triton.next_power_of_2(hidden),
+                num_warps=8)
+            return output
+        if rows >= 128 and sources > 0:
+            prefill_warps = 8 if sources >= 4 else 4
+            torch.library.wrap_triton(_mix_prefill)[(rows,)](
+                self.prefix, delta, self.blocks, score, norm, output, output if mixture is None else mixture,
+                self.prefix if mixture_count is None else mixture_count,
+                self.prefix.stride(0), delta.stride(0), self.blocks.stride(0), self.blocks.stride(1),
+                output.stride(0), (output if mixture is None else mixture).stride(0), float(eps),
+                float(output_eps), hidden, sources, write, mode, mixture is not None, mixture_count is not None,
+                self.full_rows, rows, self.row_offset, 0 if mixture is None else mixture.shape[0],
+                mixture_window or 0, mixture_alignment, triton.next_power_of_2(hidden),
+                num_warps=prefill_warps)
             return output
         torch.library.wrap_triton(_mix)[(rows,)](
             self.prefix, delta, self.blocks, score, norm, output, output if mixture is None else mixture,

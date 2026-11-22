@@ -97,11 +97,32 @@ class PreparedMLA:
                 self.latent_gather = PreparedChunkedAllGather(self.send, self.gathered_latents, runtime=latents,
                     session=session, coordinator=coordinator, name=name + ".gather_latents")
         self.dual_wave = bool(dual_wave and mode == 'prefill' and tokens % 2 == 0)
+        self.latent_gate_halves = None
+        self.latent_ring_halves = None
         self.projections = {key: prepare_projection(x, weights[key], y, session=session,
             name=name + "." + key, workspace=workspace)
             for key, x, y in (("latent_gate", source, self.local), ("q_b", self.query_norm, self.query.view(tokens, -1)))}
         if self.dual_wave:
             self.half = tokens // 2
+            if (index_cache is not None and getattr(self, 'latent_ring', None) is not None
+                    and latents is not None):
+                from .routing import RING_COLUMN_GATHER_MIN_BYTES
+                from ignition.components.collectives import PreparedRingGather
+                half_nbytes = self.half * latents.query_head_dim * source.element_size()
+                if (half_nbytes % 16 == 0
+                        and RING_COLUMN_GATHER_MIN_BYTES <= half_nbytes <= gather_ring.gather_capacity):
+                    self.latent_gate_halves = (
+                        prepare_projection(source[:self.half], weights["latent_gate"], self.local[:self.half],
+                                           session=session, name=name + ".latent_gate.w0", workspace=workspace),
+                        prepare_projection(source[self.half:], weights["latent_gate"], self.local[self.half:],
+                                           session=session, name=name + ".latent_gate.w1", workspace=workspace),
+                    )
+                    self.latent_ring_halves = (
+                        PreparedRingGather((self.half, latents.query_head_dim), source.dtype, runtime=gather_ring,
+                                           session=session, coordinator=coordinator, name=name + ".gather_latents.ring.w0"),
+                        PreparedRingGather((self.half, latents.query_head_dim), source.dtype, runtime=gather_ring,
+                                           session=session, coordinator=coordinator, name=name + ".gather_latents.ring.w1"),
+                    )
             pad_r = max(self.half, int(out_pad_rows))
             self.out_pads = (
                 buffer('output_w0', hidden, rows=pad_r)[:pad_r],
@@ -276,8 +297,82 @@ class PreparedMLA:
             and getattr(self.sparse.prefill, 'wave_attentions', None) is not None
         )
 
-    def prepare_sparse_dual(self, source, *, overlap_fn=None, on_comp_fn=None):
+    @property
+    def can_split_latent_overlap(self) -> bool:
+        return bool(
+            self.can_split_sparse
+            and self.latent_gate_halves is not None
+            and self.latent_ring_halves is not None
+            and getattr(self.sparse.prefill, 'project_halves', None) is not None
+        )
+
+    def run_latent_gate_half(self, wave: int, source_half):
+        return self.latent_gate_halves[wave](source_half)
+
+    def run_latent_ring_and_unpack_half(self, wave: int):
+        sl = slice(0, self.half) if wave == 0 else slice(self.half, 2 * self.half)
+        ring = self.latent_ring_halves[wave]
+        slots = ring.slots
+        world, _, width = slots.shape
+        slots[world - 1].copy_(self.local[sl, :width])
+        ring()
+        unpack_ring_and_rms_norm_qkv(
+            slots, ring.first_rank, self.local_q, self.local_kv,
+            self.weights['query_norm'], self.weights['kv_norm'],
+            self.query_norm[sl], self.latent[sl], self.eps)
+        ring.release()
+
+    def prepare_sparse_dual(self, source, *, overlap_fn=None, on_comp_fn=None,
+                            latent_a_done: bool = False, mix_b_fn=None):
         p, m, shards = self.projections, self.metadata, self.shards
+
+        def run_query_absorb():
+            p['q_b'](self.query_norm)
+            if self.rotary is not None:
+                self.rotary.apply(self.query, m.positions)
+            self.absorb(self.query[:, :, :128].transpose(0, 1))
+            self.absorbed[:, :, 512:].copy_(self.query[:, :, 128:])
+
+        select_positions = self.sparse.prefill.gather_and_filter if self.pcp is None else self.pcp.sort_selection
+        project_query = run_query_absorb if self.pcp is None else self.pcp.project_query
+
+        if self.can_split_latent_overlap and overlap_fn is not None and on_comp_fn is not None:
+            half = self.half
+            if not latent_a_done:
+                on_comp_fn(lambda: self.run_latent_gate_half(0, source[:half]))
+
+            def comp_wave_b_latent():
+                if mix_b_fn is not None:
+                    mix_b_fn()
+                self.run_latent_gate_half(1, source[half:])
+
+            overlap_fn(lambda: self.run_latent_ring_and_unpack_half(0), comp_wave_b_latent)
+            overlap_fn(
+                lambda: self.run_latent_ring_and_unpack_half(1),
+                lambda: self.sparse.prefill.run_project_half(0),
+            )
+
+            def run_select_prep_split():
+                self.sparse.prefill.run_project_half(1)
+                if self.rotary is not None:
+                    self.rotary.apply(self.latent, m.positions)
+                if not self.shared_slots:
+                    self.slots.copy_(shards.token_slots(m.positions, m.token_page_table))
+                write_records(self.latent, self.slots, self.cache.view(-1, RECORD_BYTES))
+                self.sparse.prefill.select_only(skip_project=True)
+                if self.pcp is not None:
+                    self.pcp.take_rows()
+
+            on_comp_fn(run_select_prep_split)
+            overlap_fn(select_positions, project_query)
+            return
+
+        if mix_b_fn is not None:
+            if on_comp_fn is not None:
+                on_comp_fn(mix_b_fn)
+            else:
+                mix_b_fn()
+
         def run_latent_proj():
             p['latent_gate'](source)
             if getattr(self, 'latent_ring', None) is not None:
@@ -288,18 +383,24 @@ class PreparedMLA:
             on_comp_fn(run_latent_proj)
         else:
             run_latent_proj()
-        if getattr(self, 'latent_ring', None) is not None:
-            slots = self.latent_ring.slots
-            self.latent_ring()
-            unpack_ring_and_rms_norm_qkv(
-                slots, self.latent_ring.first_rank, self.local_q, self.local_kv,
-                self.weights['query_norm'], self.weights['kv_norm'],
-                self.query_norm, self.latent, self.eps)
-            self.latent_ring.release()
+        def run_latent_ring_or_norm():
+            if getattr(self, 'latent_ring', None) is not None:
+                slots = self.latent_ring.slots
+                self.latent_ring()
+                unpack_ring_and_rms_norm_qkv(
+                    slots, self.latent_ring.first_rank, self.local_q, self.local_kv,
+                    self.weights['query_norm'], self.weights['kv_norm'],
+                    self.query_norm, self.latent, self.eps)
+                self.latent_ring.release()
+            else:
+                rms_norm_columns(self.query_input[:, :self.query_norm.shape[1]], self.weights['query_norm'], self.query_norm, self.eps)
+                rms_norm_columns(self.kv_input[:, :512], self.weights['kv_norm'], self.latent[:, :512], self.eps)
+                self.latent[:, 512:].copy_(self.kv_input[:, 512:])
+
+        if on_comp_fn is not None:
+            on_comp_fn(run_latent_ring_or_norm)
         else:
-            rms_norm_columns(self.query_input[:, :self.query_norm.shape[1]], self.weights['query_norm'], self.query_norm, self.eps)
-            rms_norm_columns(self.kv_input[:, :512], self.weights['kv_norm'], self.latent[:, :512], self.eps)
-            self.latent[:, 512:].copy_(self.kv_input[:, 512:])
+            run_latent_ring_or_norm()
 
         def run_select_prep():
             if self.rotary is not None:
@@ -311,15 +412,6 @@ class PreparedMLA:
             if self.pcp is not None:
                 self.pcp.take_rows()
 
-        def run_query_absorb():
-            p['q_b'](self.query_norm)
-            if self.rotary is not None:
-                self.rotary.apply(self.query, m.positions)
-            self.absorb(self.query[:, :, :128].transpose(0, 1))
-            self.absorbed[:, :, 512:].copy_(self.query[:, :, 128:])
-
-        select_positions = self.sparse.prefill.gather_and_filter if self.pcp is None else self.pcp.sort_selection
-        project_query = run_query_absorb if self.pcp is None else self.pcp.project_query
         if overlap_fn is not None and on_comp_fn is not None:
             on_comp_fn(run_select_prep)
             overlap_fn(select_positions, project_query)
@@ -330,6 +422,19 @@ class PreparedMLA:
 
     def run_sparse_out_half(self, wave: int):
         return self.out_halves[wave](self.sparse_output_features(wave))
+
+    def pcp_compute_and_pack(self, wave: int):
+        self.pcp.compute_and_pack(wave)
+
+    def pcp_send_and_sync(self, wave: int):
+        self.pcp.send_and_sync(wave)
+
+    def pcp_unpack_and_out(self, wave: int):
+        sl = slice(0, self.half) if wave == 0 else slice(self.half, 2 * self.half)
+        self.pcp.unpack_wave(wave)
+        if self.gated:
+            sigmoid_gate(self.expanded[sl], self.gate[sl])
+        return self.out_halves[wave](self.expanded[sl])
 
     def sparse_output_features(self, wave: int):
         sl = slice(0, self.half) if wave == 0 else slice(self.half, 2 * self.half)

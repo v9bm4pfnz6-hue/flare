@@ -153,12 +153,18 @@ class UnquantizedProjection:
                                    weight=weight, bias=bias),
         ),))
 
-    def __call__(self, source: torch.Tensor, *, workspace: torch.Tensor | None = None) -> torch.Tensor:
+    def __call__(self, source: torch.Tensor, *, workspace: torch.Tensor | None = None,
+                 addend: torch.Tensor | None = None) -> torch.Tensor:
         del workspace
         if self.dense:
             torch.ops.flare.sm103_dense_out(source, self.weight, self.output, self.plan.handle)
+            if addend is not None:
+                self.output.add_(addend)
             return self.output
-        return bf16_gemv.mm(source, self.weight, out=self.output, plan=self.plan, bias=self.bias)
+        bf16_gemv.mm(source, self.weight, out=self.output, plan=self.plan, bias=self.bias)
+        if addend is not None:
+            self.output.add_(addend)
+        return self.output
 
 
 class QuantizedProjection:
@@ -398,7 +404,8 @@ class QuantizedProjection:
         ),))
         register_finalizer(session, lambda: setattr(self, "workspace", selected_workspace()), workspace=workspace)
 
-    def __call__(self, source: torch.Tensor, *, workspace: torch.Tensor | None = None) -> torch.Tensor:
+    def __call__(self, source: torch.Tensor, *, workspace: torch.Tensor | None = None,
+                 addend: torch.Tensor | None = None) -> torch.Tensor:
         ws = self.workspace if workspace is None else workspace
         if self.encoded is not None:
             from b12x import gemm
@@ -408,13 +415,20 @@ class QuantizedProjection:
                 mxfp8.quantize_dense_rows(source, *self.encoded_bases, plan=self.quantizer_plan)
             gemm.mxfp8_mm_bases(self.encoded_bases[0], self.encoded_bases[2],
                 self.parts[0], self.parts[1], self.output, ws, plan=self.plan)
+            if addend is not None:
+                self.output.add_(addend)
             return self.output
         if self.sm103:
             values, scales, gain = self.parts
             torch.ops.flare.sm103_packed_out(source, values, scales, gain, self.output, ws,
                                              self.plan.handle)
+            if addend is not None:
+                self.output.add_(addend)
         else:
-            blockscaled.mm(source, self.weight, out=self.output, plan=self.plan, workspace=ws)
+            if addend is not None:
+                blockscaled.mm(source, self.weight, out=self.output, plan=self.plan, workspace=ws, addend=addend)
+            else:
+                blockscaled.mm(source, self.weight, out=self.output, plan=self.plan, workspace=ws)
         if self.bias is not None:
             self.output.add_(self.bias)
         return self.output
