@@ -3964,3 +3964,97 @@ fn fixed_host_prefixes_preserve_lengths_above_255() {
     assert_eq!(plan.lanes[0].tokens, 257);
     assert_eq!(plan.token_capacity, 257);
 }
+
+#[test]
+fn prefill_fastest_cover_applies_at_and_above_largest_capacity() {
+    // Regression: a full chunk-sized prompt (4096) and multi-chunk prompt (8192) must not split
+    // into 2048 + 2048 or 2048 + 1024 + ... when a temporarily slower 4096 graph still finishes
+    // the segment faster than a smaller graph plus remainder.
+    let make_4096 = || {
+        let mut s = interactive_engine(1, false);
+        remainder_costs(&mut s);
+        // Set 4096 to 3200 ms (1.280 tok/ms), 2048 to 1590 ms (1.288 tok/ms -> slightly higher rate!),
+        // and 1024 to 930 ms, 512 to 550 ms: for a 3584-token segment, 4096 (3200 ms) vs 2048+1024+512 (3070 ms),
+        // while for a 4096-token segment with 2048 at 1660 ms? Better: set 2048=1650 (1.241), 4096=3300,
+        // and add a 3072-equivalent test using interactive_engine's [64, 128, 256, 512, 1024, 2048, 4096]:
+        // With 1024 = 800 ms (1.28 tok/ms), 2048 = 1650 ms (1.24 tok/ms), 4096 = 3100 ms (1.32 tok/ms):
+        // Suppose 4096 temporarily spikes to 3220 ms (1.272 tok/ms < 1024's 1.28 tok/ms).
+        // Wait: 4 * 1024 = 3200 ms < 3220 ms! Instead test exact 4096-vs-(2048+1024+1024) or custom catalog:
+        // interactive_engine uses chunk=4096, so we can set any aligned catalog ending at 4096!
+        s.prefill_graphs(&[128, 256, 512, 1024, 2048, 2560, 3072, 3584, 4096])
+            .unwrap();
+        set_cost(&mut s, GraphKind::Init, 1, 1, MS);
+        for (cap, ms) in [
+            (128, 169),
+            (256, 333),
+            (512, 498),
+            (1024, 722),
+            (2048, 1084),
+            (2560, 1253),
+            (3072, 1438),
+            (3584, 1656),
+            (4096, 1920),
+        ] {
+            set_cost(&mut s, GraphKind::Prefill, 1, cap, ms * MS);
+        }
+        s
+    };
+
+    let mut s = make_4096();
+    add(&mut s, 1, 4096, 128);
+    assert_eq!(step(&mut s, 0).kind, GraphKind::Init);
+    let plan = s.plan().unwrap();
+    assert_eq!(
+        (plan.kind, plan.token_capacity, plan.lanes[0].tokens),
+        (GraphKind::Prefill, 4096, 4096)
+    );
+
+    // Same for a two-chunk 8192-token segment: 4096 + 4096 (3840 ms) beats 3584 + 3584 + 1024 (4034 ms).
+    let mut s = make_4096();
+    add(&mut s, 1, 8192, 128);
+    assert_eq!(step(&mut s, 0).kind, GraphKind::Init);
+    let plan = s.plan().unwrap();
+    assert_eq!(
+        (plan.kind, plan.token_capacity, plan.lanes[0].tokens),
+        (GraphKind::Prefill, 4096, 4096)
+    );
+}
+
+#[test]
+fn prefill_refresh_probe_charges_opportunity_cost_instead_of_full_duration() {
+    // Regression: probing a stale poisoned 4096-token prefill graph (~1860 ms) that actually beats
+    // the ordinary 3584-token graph (~1656 ms) must not debit the full 1860 ms and starve refreshes
+    // for 15+ minutes.
+    let mut s = interactive_engine(1, false);
+    s.prefill_graphs(&[512, 3584, 4096]).unwrap();
+    set_cost(&mut s, GraphKind::Init, 1, 1, MS);
+    // Keep 4096 stale & poisoned at 3000 ms while 3584 is fresh at 1656 ms.
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 498 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 4096, 3000 * MS);
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns).unwrap();
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 498 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 3584, 1656 * MS);
+    add(&mut s, 1, 16384, 128);
+    assert_eq!(measured_step(&mut s, MS, 0).kind, GraphKind::Init);
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+
+    let probe = s.plan().unwrap();
+    let key4096 = cost::Key {
+        drafts: 0,
+        kind: GraphKind::Prefill,
+        batch: 1,
+        tokens: 4096,
+        prefill: 0,
+        packed: 0,
+    };
+    assert_eq!(probe.origin, PlanOrigin::RefreshStart(key4096));
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&probe, fence).unwrap();
+    s.advance_to(s.now_ns + 1860 * MS).unwrap();
+    complete_timed(&mut s, &probe, fence, 0, true, gpu_time(1860 * MS));
+    // Displaced time for 4096 tokens at 3584's rate is ~1893 ms > 1860 ms -> excess = 0 -> charge = CREDIT_CAP_NS (5 ms).
+    assert_eq!(s.refresh_credit_ns(), 0.0);
+    // 4096 is now un-poisoned and selected as the ordinary plan.
+    let next = s.plan().unwrap();
+    assert_eq!((next.origin, next.token_capacity), (PlanOrigin::Ordinary, 4096));
+}

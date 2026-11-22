@@ -68,7 +68,12 @@ impl RefreshState {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn complete(&mut self, origin: PlanOrigin, timing: ExecutionTiming) {
+        self.complete_with_displaced(origin, timing, 0);
+    }
+
+    pub fn complete_with_displaced(&mut self, origin: PlanOrigin, timing: ExecutionTiming, displaced_ns: u64) {
         match origin {
             PlanOrigin::Ordinary => {
                 if let Some(duration) = cost::observed_duration_ns(timing) {
@@ -79,8 +84,24 @@ impl RefreshState {
             PlanOrigin::Discovery => {}
             _ => {
                 let duration = cost::observed_duration_ns(timing).unwrap_or(timing.wall_ns);
-                if origin.is_acceptance() { self.acceptance_credit_ns -= duration as f64; }
-                else { self.credit_ns -= duration as f64; }
+                if origin.is_acceptance() {
+                    self.acceptance_credit_ns -= duration as f64;
+                } else {
+                    let charge = match origin {
+                        PlanOrigin::RefreshStart(target) if target.kind.is_prefill() => {
+                            if displaced_ns > 0 {
+                                duration
+                                    .saturating_sub(displaced_ns)
+                                    .max(CREDIT_CAP_NS as u64)
+                                    .min(duration)
+                            } else {
+                                duration.min((CREDIT_CAP_NS as u64).saturating_mul(25))
+                            }
+                        }
+                        _ => duration,
+                    };
+                    self.credit_ns -= charge as f64;
+                }
                 self.active = false;
             }
         }

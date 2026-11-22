@@ -190,8 +190,21 @@ impl RequestScheduler {
             let mut dominated = vec![false; candidates.len()];
             for peers in order.chunk_by(|a, b| group(a) == group(b)) {
                 for &index in peers {
-                    dominated[index] = peers.iter().any(|&other| self.dominates_padding_with(
-                        &candidates[other], &candidates[index], || length(other), || length(index)));
+                    let candidate = &candidates[index];
+                    let cover_dominated = candidate.kind.is_prefill()
+                        && candidate.mask.count_ones() == 1
+                        && !self.starts_fastest_cover(
+                            self.slots[candidate.mask.trailing_zeros() as usize]
+                                .request
+                                .as_ref()
+                                .unwrap(),
+                            candidate.kind,
+                            candidate.batch,
+                            candidate.capacity,
+                        );
+                    dominated[index] = cover_dominated
+                        || peers.iter().any(|&other| self.dominates_padding_with(
+                            &candidates[other], &candidates[index], || length(other), || length(index)));
                 }
             }
             dominated
@@ -359,16 +372,15 @@ impl RequestScheduler {
         batch: usize,
         capacity: usize,
     ) -> bool {
-        const UNITS: usize = 128;
+        const UNITS: usize = 256;
         const CAPACITIES: usize = 16;
         let catalog = self.prefill_catalog(kind);
-        let (Some(&unit), Some(&largest)) = (catalog.first(), catalog.last()) else {
+        let Some(&unit) = catalog.first() else {
             return true;
         };
-        let segment = self.prefill_work(request, largest);
+        let segment = self.prefill_work(request, usize::MAX);
         let work = self.prefill_work(request, capacity);
         if work >= segment
-            || segment >= largest
             || work != capacity
             || catalog.len() > CAPACITIES
             || catalog.iter().any(|c| c % unit != 0)
@@ -921,7 +933,6 @@ impl RequestScheduler {
                     || (duration_ns == 0 && catalog.iter()
                         .take_while(|&&smaller| smaller < capacity)
                         .any(|&smaller| self.prefill_work(r, smaller) == work))
-                    || !self.starts_fastest_cover(r, kind, batch, capacity)
                 {
                     continue;
                 }
@@ -1202,7 +1213,22 @@ impl RequestScheduler {
                 }
             }
             if let Some((_, target, candidate)) = best {
-                return self.available_plan(candidate, log_scale, PlanOrigin::RefreshStart(target));
+                let displaced_ns = if target.kind.is_prefill()
+                    && ordinary.kind.is_prefill()
+                    && ordinary.work > 0
+                    && candidate.work > 0
+                {
+                    ((u128::from(ordinary.duration_ns) * (candidate.work as u128))
+                        / (ordinary.work as u128)) as u64
+                } else {
+                    0
+                };
+                return self.available_plan_with_displaced(
+                    candidate,
+                    log_scale,
+                    PlanOrigin::RefreshStart(target),
+                    displaced_ns,
+                );
             }
         }
         if self.refresh.acceptance_ready() && self.speculative_fixed_width.is_none() {
@@ -1216,7 +1242,14 @@ impl RequestScheduler {
     fn available_plan(
         &self, candidate: Candidate, log_scale: f64, origin: PlanOrigin,
     ) -> Option<ScheduledPlan> {
-        let plan = self.materialize(candidate, log_scale, origin);
+        self.available_plan_with_displaced(candidate, log_scale, origin, 0)
+    }
+
+    fn available_plan_with_displaced(
+        &self, candidate: Candidate, log_scale: f64, origin: PlanOrigin, refresh_displaced_ns: u64,
+    ) -> Option<ScheduledPlan> {
+        let mut plan = self.materialize(candidate, log_scale, origin);
+        plan.refresh_displaced_ns = refresh_displaced_ns;
         // A winning feedback operation drains the queue instead of yielding to
         // lower-value work that would keep its execution window occupied.
         if self.plan_requires_feedback(&plan) && !self.submissions.is_empty() {
@@ -1268,6 +1301,7 @@ impl RequestScheduler {
             estimated_duration_ns: candidate.duration_ns,
             selection_value_rate: candidate.rate.score,
             selection_log_scale: log_scale,
+            refresh_displaced_ns: 0,
             step: ScheduledStep { draft_tokens: candidate.draft_tokens, packed_token_capacity: candidate.packed_token_capacity,
                 kind: candidate.kind,
                 batch_capacity: candidate.batch,

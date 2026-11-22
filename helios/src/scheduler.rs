@@ -561,6 +561,7 @@ pub struct ScheduledPlan {
     selection_log_scale: f64,
     origin: PlanOrigin,
     selected_cost: SelectedCost,
+    refresh_displaced_ns: u64,
 }
 
 impl ScheduledPlan {
@@ -583,6 +584,7 @@ struct Submission {
     expected_tokens: [f64; REQUEST_LANES],
     origin: PlanOrigin,
     timing: SubmittedTiming,
+    refresh_displaced_ns: u64,
 }
 impl std::ops::Deref for Submission {
     type Target = ScheduledStep;
@@ -2288,6 +2290,7 @@ impl RequestScheduler {
                 expected_tokens,
                 origin,
                 timing: submitted_timing,
+                refresh_displaced_ns: plan.refresh_displaced_ns,
             },
         );
         Ok(())
@@ -2499,7 +2502,7 @@ impl RequestScheduler {
         }
         self.refresh.validate_completion(step.origin, timing)?;
         let submission = self.submissions.remove(&fence).unwrap();
-        self.refresh.complete(submission.origin, timing);
+        self.refresh.complete_with_displaced(submission.origin, timing, submission.refresh_displaced_ns);
         self.observe_execution(&submission.step, timing);
         let step = submission.step;
         let now_ns = self.now_ns;
