@@ -322,6 +322,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
     shard = TensorParallelShard(rank, len(config.devices))
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
+    # Allocate the 128 MiB-BAR1-aligned PEX88096 multicast receive window while VRAM is empty
+    # and unfragmented, before ModelWeights.load consumes ~85 GiB of device memory.
+    if group is not None and shard.world_size == 9:
+        from b12x.comm.pcie._mcast_pex88096 import get_or_create_mcast_context, mcast_enabled
+        if mcast_enabled(shard.world_size):
+            get_or_create_mcast_context(group, device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
         headers = [shard.header_sha256 for shard in manifest.shards]
