@@ -28,6 +28,8 @@ pub use metadata::{unverified_metadata, unverified_metadata_selected};
 mod memory;
 mod model;
 mod payload;
+#[cfg(unix)]
+mod pcie_mcast;
 mod protection;
 mod protobuf;
 pub use protobuf::wire;
@@ -98,6 +100,8 @@ pub struct NativeResources {
     integrated: bool,
     events: HashMap<String, Handle>,
     cache: Option<flare_selene::CacheGeometry>,
+    #[cfg(unix)]
+    mcast_recv: Option<(String, u64)>,
     #[cfg(windows)]
     host_mappings: Vec<(u64, usize)>,
 }
@@ -354,6 +358,8 @@ impl NativeResources {
                 integrated: integrated != 0,
                 events: HashMap::new(),
                 cache: None,
+                #[cfg(unix)]
+                mcast_recv: None,
                 #[cfg(windows)]
                 host_mappings: Vec::new(),
             };
@@ -495,33 +501,57 @@ impl NativeResources {
                 let address = if let Some(address) = allocation.address {
                     match allocation.memory {
                         Memory::Device => {
-                            let properties = AllocationProperties {
-                                kind: 1,
-                                handles: 0,
-                                location: Location {
-                                    kind: 1,
-                                    device: self.device,
-                                },
-                                windows: null_mut(),
-                                flags: [0; 8],
-                            };
-                            let mut physical = 0;
-                            driver.check(
-                                "cuMemCreate",
-                                (driver.physical_create)(
-                                    &mut physical,
+                            #[cfg(unix)]
+                            let handled_mcast = if allocation.name == pcie_mcast::RECV_NAME {
+                                let info = pcie_mcast::allocate_aligned_recv(
+                                    &driver,
+                                    self.device,
+                                    address,
                                     allocation.nbytes,
-                                    &properties,
-                                    0,
-                                ),
-                            )?;
-                            let mapped = (driver.map)(address, allocation.nbytes, 0, physical, 0);
-                            (driver.physical_release)(physical);
-                            driver.check("cuMemMap", mapped)?;
+                                )?;
+                                self.mcast_recv = Some(info);
+                                true
+                            } else {
+                                false
+                            };
+                            #[cfg(not(unix))]
+                            let handled_mcast = false;
+                            if !handled_mcast {
+                                let properties = AllocationProperties {
+                                    kind: 1,
+                                    handles: 0,
+                                    location: Location {
+                                        kind: 1,
+                                        device: self.device,
+                                    },
+                                    windows: null_mut(),
+                                    flags: [0; 8],
+                                };
+                                let mut physical = 0;
+                                driver.check(
+                                    "cuMemCreate",
+                                    (driver.physical_create)(
+                                        &mut physical,
+                                        allocation.nbytes,
+                                        &properties,
+                                        0,
+                                    ),
+                                )?;
+                                let mapped =
+                                    (driver.map)(address, allocation.nbytes, 0, physical, 0);
+                                (driver.physical_release)(physical);
+                                driver.check("cuMemMap", mapped)?;
+                            }
                         }
                         Memory::MappedHost => {
                             #[cfg(unix)]
-                            {
+                            if allocation.name == pcie_mcast::APERTURE_NAME {
+                                pcie_mcast::acquire_aperture(
+                                    &driver,
+                                    address,
+                                    allocation.nbytes,
+                                )?;
+                            } else {
                                 let mapped = libc::mmap(
                                     address as Handle,
                                     allocation.nbytes,
@@ -616,7 +646,13 @@ impl NativeResources {
                 if allocation.stored_bytes() < allocation.nbytes {
                     match allocation.memory {
                         Memory::MappedHost => {
-                            std::ptr::write_bytes(address as *mut u8, 0, allocation.nbytes)
+                            #[cfg(unix)]
+                            let skip_zero = allocation.name == pcie_mcast::APERTURE_NAME;
+                            #[cfg(not(unix))]
+                            let skip_zero = false;
+                            if !skip_zero {
+                                std::ptr::write_bytes(address as *mut u8, 0, allocation.nbytes)
+                            }
                         }
                         Memory::Device => driver.check(
                             "cuMemsetD8_v2",
@@ -933,12 +969,18 @@ impl NativeResources {
                             destination,
                             nbytes,
                         } => {
-                            let endpoint = |reference| CopyEndpoint {
-                                memory_type: 2,
-                                device: self.address(reference),
-                                pitch: *nbytes,
-                                height: 1,
-                                ..CopyEndpoint::default()
+                            let endpoint = |reference: &Reference| {
+                                #[cfg(unix)]
+                                let is_mcast = reference.allocation == pcie_mcast::APERTURE_NAME;
+                                #[cfg(not(unix))]
+                                let is_mcast = false;
+                                CopyEndpoint {
+                                    memory_type: if is_mcast { 4 } else { 2 },
+                                    device: self.address(reference),
+                                    pitch: *nbytes,
+                                    height: 1,
+                                    ..CopyEndpoint::default()
+                                }
                             };
                             let params = CopyParams {
                                 source: endpoint(source),
@@ -1162,7 +1204,7 @@ impl Drop for NativeResources {
             for module in self.modules.iter().rev() {
                 (self.driver.module_unload)(*module);
             }
-            for allocation in self.allocations.values() {
+            for (name, allocation) in &self.allocations {
                 if allocation.nbytes == 0 {
                     continue;
                 }
@@ -1177,7 +1219,13 @@ impl Drop for NativeResources {
                     }
                     (Memory::MappedHost, _) => {
                         #[cfg(unix)]
-                        {
+                        if name == pcie_mcast::APERTURE_NAME {
+                            pcie_mcast::release_aperture(
+                                &self.driver,
+                                allocation.address,
+                                allocation.nbytes,
+                            );
+                        } else {
                             (self.driver.host_unregister)(allocation.address as Handle);
                             libc::munmap(allocation.address as Handle, allocation.nbytes);
                         }

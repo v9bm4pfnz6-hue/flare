@@ -45,6 +45,33 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::execution(ExecutionError::Worker, message)
 }
 
+#[cfg(target_os = "linux")]
+fn pin_rank_thread_ccd0(rank: usize) {
+    if std::env::var_os("FLARE_DISABLE_CCD_PIN").is_some() {
+        return;
+    }
+    // Keep up to 9 rank control threads inside CCD0 (Ryzen 9 7950X: cores 0..7 + SMT 16..23)
+    // to eliminate cross-CCD Infinity Fabric latency on rank command/reply channels.
+    const CCD0_CPUS: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23];
+    let ncpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    if ncpus < 16 || rank >= CCD0_CPUS.len() {
+        return;
+    }
+    let cpu = CCD0_CPUS[rank];
+    if (cpu as libc::c_long) >= ncpus {
+        return;
+    }
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(cpu, &mut set);
+        let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_rank_thread_ccd0(_rank: usize) {}
+
 struct Step {
     fence: Fence,
     graph: usize,
@@ -125,6 +152,7 @@ impl ThreadedExecutor {
                 return Err(invalid("rank graph I/O schemas differ"));
             }
         }
+        pin_rank_thread_ccd0(0);
         let local = unsafe { GraphExecutor::new_unstarted(manifest)? };
         let mut result = Self {
             local,
@@ -139,6 +167,7 @@ impl ThreadedExecutor {
             let thread = thread::Builder::new()
                 .name(format!("flare-rank-{}", index + 1))
                 .spawn(move || {
+                    pin_rank_thread_ccd0(index + 1);
                     let mut executor = match unsafe { GraphExecutor::new_unstarted(manifest) } {
                         Ok(executor) => executor,
                         Err(error) => {

@@ -2650,6 +2650,15 @@ fn engram_semantics_compatible(
     Ok(())
 }
 
+/// Returns the effective MoonViT layout of one rebuild manifest.
+fn rebuild_vision_layout(manifest: &runtime::RebuildManifest) -> &str {
+    if manifest.vision_layout.is_empty() {
+        "replicated"
+    } else {
+        manifest.vision_layout.as_str()
+    }
+}
+
 /// Compares the semantic preparation inputs of two rebuild manifests.
 ///
 /// Tensor-parallel size, capacity, concurrency, chunking, and speculative shape
@@ -2683,6 +2692,7 @@ fn rebuild_compatible(
         && a.online_mxfp8 == b.online_mxfp8
         && a.language_model_only == b.language_model_only
         && a.mla_compute_mode == b.mla_compute_mode
+        && rebuild_vision_layout(a) == rebuild_vision_layout(b)
         && speculation(&a.speculation) == speculation(&b.speculation)
 }
 

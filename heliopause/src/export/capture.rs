@@ -659,12 +659,22 @@ fn capture_graph(
                         "only contiguous device-to-device graph copies are supported",
                     ));
                 }
+                let is_mcast_aperture = |addr: u64| -> bool {
+                    allocations.iter().any(|a| {
+                        a.name == "pcie-mcast-aperture"
+                            && addr >= a.address
+                            && addr < a.address.saturating_add(a.nbytes)
+                    })
+                };
                 for endpoint in [&params.source, &params.destination] {
-                    if ![2, 4].contains(&endpoint.memory)
+                    let allowed_mem = [2, 4].contains(&endpoint.memory)
+                        && (endpoint.memory != 4
+                            || cuda.is_device(endpoint.device)?
+                            || is_mcast_aperture(endpoint.device));
+                    if !allowed_mem
                         || endpoint.y != 0
                         || endpoint.z != 0
                         || endpoint.lod != 0
-                        || (endpoint.memory == 4 && !cuda.is_device(endpoint.device)?)
                     {
                         return Err(invalid(
                             "only contiguous device-to-device graph copies are supported",

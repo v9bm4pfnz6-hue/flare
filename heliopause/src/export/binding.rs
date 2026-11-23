@@ -691,10 +691,9 @@ fn validate_sampling(value: &serde_json::Value) -> super::Result<()> {
         };
         v.is_finite()
             && v.abs() <= f32::MAX as f64
-            && (!matches!(name, "temperature" | "top_p" | "repetition_penalty")
+            && (!matches!(name, "temperature" | "repetition_penalty")
                 || v >= f32::MIN_POSITIVE as f64)
-            && (name != "top_p" || v <= 1.)
-            && (name != "min_p" || (0. ..=1.).contains(&v))
+            && (!matches!(name, "top_p" | "min_p") || (0. ..=1.).contains(&v))
     };
     for name in names.into_iter().chain(["top_k", "seed"]) {
         if !values.get(name).is_some_and(|v| valid(name, v)) {

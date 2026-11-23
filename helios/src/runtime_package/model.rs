@@ -537,6 +537,8 @@ impl NativeModel {
         }
         let mut allocations = Vec::new();
         let mut ranges = Vec::new();
+        #[cfg(unix)]
+        let mut shared_mcast_aperture: Option<(u64, u64)> = None;
         for package in &mut packages {
             // Peer allocations name storage another rank owns and are checked against the model index below.
             for allocation in package
@@ -550,6 +552,18 @@ impl NativeModel {
                 let end = address
                     .checked_add(allocation.extent() as u64)
                     .ok_or_else(|| invalid("allocation range overflow"))?;
+                #[cfg(unix)]
+                if allocation.name == super::pcie_mcast::APERTURE_NAME {
+                    match shared_mcast_aperture {
+                        Some(existing) if existing == (address, end) => continue,
+                        Some(_) => {
+                            return Err(invalid(
+                                "PCIe multicast aperture address differs across ranks",
+                            ));
+                        }
+                        None => shared_mcast_aperture = Some((address, end)),
+                    }
+                }
                 allocations.push((address, end));
             }
             for reservation in package.reservations.drain(..) {
@@ -788,6 +802,8 @@ impl NativeModel {
                 embedding_host_bytes,
             )?;
             model.grant_peer_access(&descriptor.peer_memory)?;
+            #[cfg(unix)]
+            model.configure_pcie_mcast()?;
             model.prepare_offload(root, options, progress, active)?;
         }
         Ok(model)
@@ -888,6 +904,27 @@ impl NativeModel {
             }
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn configure_pcie_mcast(&self) -> Result<()> {
+        let mut entries = Vec::new();
+        for (idx, rank) in self.ranks.iter().enumerate() {
+            if let Some((bdf, phys)) = &rank.mcast_recv {
+                entries.push((idx, bdf.clone(), *phys));
+            }
+        }
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if entries.len() != self.ranks.len() {
+            return Err(invalid(format!(
+                "incomplete PCIe multicast receive windows: {}/{} ranks",
+                entries.len(),
+                self.ranks.len()
+            )));
+        }
+        super::pcie_mcast::enable_switches(&entries)
     }
 
     fn parallel<F: super::payload::Files>(
