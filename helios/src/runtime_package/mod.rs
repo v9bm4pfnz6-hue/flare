@@ -474,7 +474,13 @@ impl NativeResources {
                     "package needs {footprint} device bytes; only {free} are free"
                 )));
             }
-            for allocation in &package.allocations {
+            // Allocate pcie-mcast-recv first while VRAM is empty and unfragmented so its
+            // 128 MiB-BAR1-aligned physical window never competes with loaded weights.
+            let mut allocation_order: Vec<_> =
+                package.allocations.iter().collect();
+            #[cfg(unix)]
+            allocation_order.sort_by_key(|a| usize::from(a.name != pcie_mcast::RECV_NAME));
+            for allocation in allocation_order {
                 if self
                     .allocations
                     .get(&allocation.name)
@@ -679,7 +685,13 @@ impl NativeResources {
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
             payload::load(self, files, package, phase, ranks)?;
-            for allocation in &package.allocations {
+            // Allocate pcie-mcast-recv first while VRAM is empty and unfragmented so its
+            // 128 MiB-BAR1-aligned physical window never competes with loaded weights.
+            let mut allocation_order: Vec<_> =
+                package.allocations.iter().collect();
+            #[cfg(unix)]
+            allocation_order.sort_by_key(|a| usize::from(a.name != pcie_mcast::RECV_NAME));
+            for allocation in allocation_order {
                 for relocation in &allocation.relocations {
                     let address =
                         self.allocations[&allocation.name].address + relocation.offset as u64;
