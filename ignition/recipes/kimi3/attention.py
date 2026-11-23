@@ -236,8 +236,8 @@ class PreparedMLA:
         p["latent_gate"](source)
         if getattr(self, 'latent_ring', None) is not None:
             slots = self.latent_ring.slots
-            world, tokens, width = slots.shape
-            slots[world - 1].copy_(self.local[:, :width])
+            _, tokens, width = slots.shape
+            slots[self.latent_ring.own_slot].copy_(self.local[:, :width])
             self.latent_ring()
             unpack_ring_and_rms_norm_qkv(
                 slots, self.latent_ring.first_rank, self.local_q, self.local_kv,
@@ -313,8 +313,8 @@ class PreparedMLA:
         sl = slice(0, self.half) if wave == 0 else slice(self.half, 2 * self.half)
         ring = self.latent_ring_halves[wave]
         slots = ring.slots
-        world, _, width = slots.shape
-        slots[world - 1].copy_(self.local[sl, :width])
+        _, _, width = slots.shape
+        slots[ring.own_slot].copy_(self.local[sl, :width])
         ring()
         unpack_ring_and_rms_norm_qkv(
             slots, ring.first_rank, self.local_q, self.local_kv,
@@ -377,8 +377,8 @@ class PreparedMLA:
             p['latent_gate'](source)
             if getattr(self, 'latent_ring', None) is not None:
                 slots = self.latent_ring.slots
-                world, _, width = slots.shape
-                slots[world - 1].copy_(self.local[:, :width])
+                _, _, width = slots.shape
+                slots[self.latent_ring.own_slot].copy_(self.local[:, :width])
         if on_comp_fn is not None:
             on_comp_fn(run_latent_proj)
         else:

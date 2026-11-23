@@ -272,7 +272,7 @@ class PreparedGatheredDSA:
             if self.ring_gather is not None:
                 if pcp_owner_rows:
                     self.owned_selected = zeros((total_local_rows, 2048), torch.int32)
-                own = self.ring_gather.slots[world - 1] if self.owned_selected is None else self.owned_selected
+                own = self.ring_gather.slots[self.ring_gather.own_slot] if self.owned_selected is None else self.owned_selected
                 self.slice_selectors = tuple(
                     PreparedSparseIndexer(
                         self.owned_q_fp8[s * self.local_rows : (s + 1) * self.local_rows],

@@ -205,7 +205,7 @@ class PreparedLatentShardGather:
             for index, (begin, end) in enumerate(self.bounds)]
 
     def pack_ring(self):
-        own_i16 = self.ring.slots[self.world - 1].view(torch.int16)
+        own_i16 = self.ring.slots[self.ring.own_slot].view(torch.int16)
         down_i16 = self.local_down.view(torch.int16)
         router_i16 = self.local_router.view(torch.int16)
         rows = down_i16.shape[0]
@@ -273,7 +273,7 @@ class PreparedRingColumnGather:
         if self.ring is None:
             return self.fallback(source)
         slots = self.ring.slots
-        slots[self.world - 1].copy_(source)
+        slots[self.ring.own_slot].copy_(source)
         self.ring()
         _copy_slot_blocks(self.output, slots, self.local_cols, self.ring.first_rank)
         self.ring.release()

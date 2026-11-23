@@ -622,8 +622,9 @@ class PreparedLatentMoE:
         else:
             self.expert_reduce(routed)
             rms_norm_columns(self.latent_sum, self.latent_norm, self.up_input, self.eps, begin=self.latent_begin)
-        if not defer_shared_add and prezeroed and not two_stage:
-            self.up(self.up_input, addend=self.shared.down.output)
+        if not defer_shared_add and not two_stage and (prezeroed or not self.shared.concurrent):
+            shared = self.shared.down.output if prezeroed else self.shared(source)
+            self.up(self.up_input, addend=shared)
             return self.output
         self.up(self.up_input)
         if prezeroed and not two_stage:

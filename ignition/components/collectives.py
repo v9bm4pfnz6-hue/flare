@@ -299,7 +299,13 @@ class PreparedAllReduce:
                                 out.data_ptr(),
                                 call["size_packs"],
                                 (call["payload_ready_region_packs"]
-                                 if call["transport"] in ("remote_push_full", "remote_push_rsag", "remote_push_rsag_side")
+                                 if call["transport"] in (
+                                     "remote_push_full",
+                                     "remote_push_rsag",
+                                     "remote_push_rsag_side",
+                                     "remote_push_full_mcast",
+                                     "remote_push_rsag_mcast",
+                                 )
                                  else call["remote_push_region_packs"]),
                                 int(st.eager_buffer_bytes or 0) // 16,
                                 *plan_obj.remote_push_slot_ptrs,
@@ -991,7 +997,11 @@ class PreparedRingGather:
         shape = tuple(shape)
         self.runtime = runtime
         self.slots = slots = runtime.gather_slots(shape, dtype)
-        self.first_rank = runtime.gather_rank(0)
+        if hasattr(runtime, "gather_slot_layout"):
+            self.first_rank, self.own_slot = runtime.gather_slot_layout(slots)
+        else:
+            self.first_rank = runtime.gather_rank(0)
+            self.own_slot = runtime.world_size - 1
         self.plan = pcie.plan(gather_query_from_metadata(runtime, shape=shape, dtype=dtype), runtime=runtime)
 
         def prepare(state):

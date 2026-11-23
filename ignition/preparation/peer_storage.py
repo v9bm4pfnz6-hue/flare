@@ -136,4 +136,11 @@ class PeerStorage(CudaRTLibrary):
 
         context, _ = flare_heliopause.current_context()
         ranges = [(address, size) for address, size in self.owned.items() if address not in self.dynamic]
+        try:
+            from b12x.comm.pcie._mcast_pex88096 import active_mcast_context
+            mcast_ctx = active_mcast_context()
+            if mcast_ctx is not None:
+                ranges.append((mcast_ctx.recv_va, mcast_ctx.window_bytes))
+        except Exception:
+            pass
         flare_heliopause.export_reset_peer_storage(context, ranges, self)

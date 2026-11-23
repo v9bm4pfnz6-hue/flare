@@ -231,6 +231,17 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     allocations.extend(Allocation(region.name, region.address, region.extent, alignment=storage.granularity,
         initialize="zero", preserve_address=True, sizing=dict(capacity=region.group,
         unit_bytes=region.unit_bytes, maximum=region.maximum)) for region in dynamic)
+    try:
+        from b12x.comm.pcie._mcast_pex88096 import active_mcast_context
+        mcast_ctx = active_mcast_context()
+    except Exception:
+        mcast_ctx = None
+    if mcast_ctx is not None:
+        allocations.append(Allocation("pcie-mcast-aperture", mcast_ctx.aperture_va, mcast_ctx.window_bytes,
+            alignment=4096, initialize="zero", preserve_address=True, memory="mapped_host"))
+        allocations.append(Allocation("pcie-mcast-recv", mcast_ctx.recv_va, mcast_ctx.window_bytes,
+            alignment=storage.granularity, initialize="zero", preserve_address=True, memory="device"))
+        zero_ranges.append((mcast_ctx.recv_va, mcast_ctx.window_bytes))
     numeric_bounds = [*allocations, *(Allocation(f"recorded-{address}", address, size)
         for address, (size, kind) in images.allocations.items() if kind == "device")]
     numeric, parameter_layouts = live_metadata(
