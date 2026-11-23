@@ -15,6 +15,21 @@ pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/flare.runtime.rs"));
 }
 
+impl wire::RebuildManifest {
+    /// Resolve the recorded draft-body conversion for preparation compatibility.
+    /// An omitted DFlash2/DSpark override inherits online conversion's `all` scope;
+    /// an omitted scope itself means `all` in persisted rebuild metadata.
+    pub fn effective_draft_body_quantization(&self) -> Option<&str> {
+        let speculation = self.speculation.as_ref()?;
+        speculation.draft_body_quantization.as_deref().or_else(|| {
+            (matches!(speculation.method.as_str(), "dflash2" | "dspark")
+                && self.online_mxfp8
+                && matches!(self.online_mxfp8_scope.as_str(), "" | "all"))
+            .then_some("mxfp8")
+        })
+    }
+}
+
 impl wire::ExecutionGraph {
     pub(super) fn packed_tokens(&self) -> u64 {
         if self.kind == "mixed" {

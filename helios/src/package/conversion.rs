@@ -2690,6 +2690,9 @@ fn rebuild_compatible(
         && a.local_checkpoint == b.local_checkpoint
         && a.expert_scale_compression == b.expert_scale_compression
         && a.online_mxfp8 == b.online_mxfp8
+        && (if a.online_mxfp8_scope.is_empty() { "all" } else { &a.online_mxfp8_scope })
+            == (if b.online_mxfp8_scope.is_empty() { "all" } else { &b.online_mxfp8_scope })
+        && a.effective_draft_body_quantization() == b.effective_draft_body_quantization()
         && a.language_model_only == b.language_model_only
         && a.mla_compute_mode == b.mla_compute_mode
         && rebuild_vision_layout(a) == rebuild_vision_layout(b)
