@@ -17,9 +17,11 @@ from ignition.components.moe import PreparedRouter, PreparedRoutedExperts, Route
 from ignition.components.recurrent import DeltaMetadata, _commit_convolution
 from ignition.components.vocabulary import PreparedVocabularyProjection
 from ignition.components.kda_speculation import PreparedKDAReplay
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
 from .attention import PreparedMLA
+from .config import padded_width
 from .kda import PreparedKDA
 from .pointwise import rms_norm_columns, situ
 from .projections import prepare_projection
@@ -142,15 +144,22 @@ class DecoderStorage:
     latent_begin: torch.Tensor
     allocator: object = None
     stage_allocators: dict = field(default_factory=dict)
+    dual_tc_flags: torch.Tensor | None = None
 
     @classmethod
     def allocate(cls, config, shard, device, *, scratch=None, allocator=None):
         # Rank-specific offsets stay in tensors so every rank replays rank zero's compiled forward.
+        latent = config.text.get("routed_expert_hidden_size", 0)
+        experts = config.text.get("num_experts", 0)
+        n_a = padded_width(latent, shard.world_size, 32) if latent > 0 else 0
+        n_b = padded_width(experts, shard.world_size, 8) if experts > 0 else 0
+        flags_n = max(64, (n_a + 15) // 16 + (n_b + 15) // 16)
+        dual_tc_flags = torch.zeros((flags_n,), dtype=torch.uint32, device=device)
         return cls({} if scratch is None else scratch,
             torch.arange(*shard.padded_partition(config.hidden, alignment=64), device=device).clamp(
                 max=config.hidden - 1),
             torch.tensor(shard.padded_partition(config.text["routed_expert_hidden_size"], alignment=32)[:1],
-                         dtype=torch.int32, device=device), allocator)
+                         dtype=torch.int32, device=device), allocator, dual_tc_flags=dual_tc_flags)
 
     def scratch_tensors(self):
         return tuple(self.scratch.values())
@@ -455,6 +464,8 @@ class PreparedLatentMoE:
         self.route_gather = None
         self.prefill_route_gather = None
         self.fused_router_down = None
+        self.dual_down_router = None
+        import importlib.util
         from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
         from ignition.components import sm103_projection
         can_fuse_router_down = (
@@ -473,6 +484,27 @@ class PreparedLatentMoE:
             and weights["latent_down_rows"].in_features % 16 == 0
             and weights["latent_down_rows"].padded_in_features % 32 == 0
         )
+        can_fuse_dual_bf16 = (
+            not can_fuse_router_down
+            and route_runtime is not None
+            and 1 <= tokens <= 32
+            and tokens <= ROUTE_ROWS
+            and hidden % 64 == 0
+            and device.type == "cuda"
+            and not sm103_projection.is_sm103(device)
+            and source.dtype == torch.bfloat16
+            and source.is_contiguous()
+            and source.data_ptr() % 16 == 0
+            and isinstance(weights["latent_down_rows"], torch.Tensor)
+            and isinstance(weights["router"], torch.Tensor)
+            and weights["latent_down_rows"].dtype == torch.bfloat16
+            and weights["router"].dtype == torch.bfloat16
+            and weights["latent_down_rows"].is_contiguous()
+            and weights["router"].is_contiguous()
+            and weights["latent_down_rows"].data_ptr() % 16 == 0
+            and weights["router"].data_ptr() % 16 == 0
+            and importlib.util.find_spec("b12x.gemm.bf16_gemv._dual_tc") is not None
+        )
         if can_fuse_router_down:
             self.router_projection = None
             self.down = None
@@ -481,6 +513,47 @@ class PreparedLatentMoE:
             self.fused_router_down = PreparedFusedRouterLatentDown(
                 source, weights["router"], weights["latent_down_rows"],
                 local_logits, local_down, session=session, name=name + ".router_latent_down",
+            )
+            self.route_gather = PreparedRouteGather(local_down, local_logits, weights["correction"],
+                self.latent, routes.weights, routes.ids, runtime=route_runtime, session=session,
+                coordinator=coordinator, name=name + ".route_gather",
+                buffers=buffers.setdefault("route_gather_transport", {}), allocator=allocator,
+                gather_runtime=route_gather_runtime)
+        elif can_fuse_dual_bf16:
+            from b12x.gemm.bf16_gemv._dual_tc import (
+                compile_dual_tc_projection,
+                dual_tc_flags_numel,
+                dual_tc_scratch_numel,
+                dual_tc_split_k,
+            )
+
+            w_down = weights["latent_down_rows"]
+            w_router = weights["router"]
+            record_numeric_tensor(w_down)
+            record_numeric_tensor(w_router)
+            n_a, n_b = int(w_down.shape[0]), int(w_router.shape[0])
+            split_k = dual_tc_split_k(n_a, n_b, hidden, tokens)
+            flags_needed = dual_tc_flags_numel(n_a, n_b)
+            flags = storage.dual_tc_flags
+            if flags is None or flags.numel() < flags_needed or flags.device != device:
+                flags = torch.zeros((flags_needed,), dtype=torch.uint32, device=device)
+            scratch_needed = dual_tc_scratch_numel(n_a, n_b, tokens, split_k)
+            if "dual_tc_scratch" not in buffers or buffers["dual_tc_scratch"].numel() < scratch_needed:
+                buffers["dual_tc_scratch"] = (
+                    torch.zeros((scratch_needed,), dtype=torch.float32, device=device)
+                    if allocator is None
+                    else allocator.zeros((scratch_needed,), torch.float32)
+                )
+            dual_scratch = buffers["dual_tc_scratch"][:scratch_needed]
+            self._dual_program = compile_dual_tc_projection(
+                int(device.index or 0), tokens, split_k, n_a, n_b, hidden
+            )
+            self.router_projection = None
+            self.down = None
+            local_down = buffer("local_down", local_latent)
+            self.down_output = local_down
+            self.dual_down_router = (
+                w_down, w_router, local_down, local_logits, dual_scratch, flags, tokens, split_k
             )
             self.route_gather = PreparedRouteGather(local_down, local_logits, weights["correction"],
                 self.latent, routes.weights, routes.ids, runtime=route_runtime, session=session,
@@ -536,11 +609,12 @@ class PreparedLatentMoE:
         self.experts = PreparedRoutedExperts(self.latent, weights["experts"], routes.ids, routes.weights,
             self.expert_output, workspace=workspace, session=session, name=name + ".experts")
         # Gathered routing and routed experts have independent operands and scratch from the shared expert branch.
-        routed_plans = (
-            (self.fused_router_down.plan, self.experts.plan, self.up.plan)
-            if self.fused_router_down is not None
-            else (self.router_projection.plan, self.down.plan, self.experts.plan, self.up.plan)
-        )
+        if self.fused_router_down is not None:
+            routed_plans = (self.fused_router_down.plan, self.experts.plan, self.up.plan)
+        elif self.dual_down_router is not None:
+            routed_plans = (self.experts.plan, self.up.plan)
+        else:
+            routed_plans = (self.router_projection.plan, self.down.plan, self.experts.plan, self.up.plan)
         self.shared = PreparedMLP(weights["shared"], source, session=session, name=name + ".shared",
                                   buffers=buffers.setdefault("shared", {}), allocator=allocator,
                                   workspace=workspace, parallel_plans=routed_plans
@@ -578,6 +652,13 @@ class PreparedLatentMoE:
         if self.route_gather is not None:
             if self.fused_router_down is not None:
                 self.fused_router_down(source)
+            elif self.dual_down_router is not None:
+                from b12x.gemm.bf16_gemv._dual_tc import bf16_dual_gemv_out
+
+                w_down, w_router, local_down, local_logits, dual_scratch, flags, max_rows, split_k = (
+                    self.dual_down_router
+                )
+                bf16_dual_gemv_out(source, w_down, w_router, local_down, local_logits, dual_scratch, flags, max_rows, split_k)
             else:
                 self.router_projection(source)
                 self.down(source)

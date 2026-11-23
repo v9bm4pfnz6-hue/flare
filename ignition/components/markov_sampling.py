@@ -132,9 +132,9 @@ def _row_live(
 
 
 @triton.jit
-def _transition_bias(Embed, Head, HeadScale, row, token, inside,
+def _transition_bias(Embed, EmbedScale, Head, HeadScale, row, token, inside,
                      RANK: tl.constexpr, CHUNK: tl.constexpr, BLOCK: tl.constexpr,
-                     FP8: tl.constexpr):
+                     FP8: tl.constexpr, EMBED_FP8: tl.constexpr):
     bias = tl.full((BLOCK,), 0.0, tl.float32)
     for start in tl.static_range(0, RANK, CHUNK):
         column = start + tl.arange(0, CHUNK)
@@ -144,7 +144,51 @@ def _transition_bias(Embed, Head, HeadScale, row, token, inside,
         bias += tl.sum(weights * embedding[None, :], 1)
     if FP8:
         bias *= tl.load(HeadScale + token, inside, other=0.0).to(tl.float32)
+    if EMBED_FP8:
+        bias *= tl.load(EmbedScale + row).to(tl.float32)
     return bias
+
+
+@triton.jit
+def _row_scaled_embedding_kernel(Tokens, Values, Scale, Output, V: tl.constexpr,
+                                 RANK: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    tok = tl.minimum(tl.maximum(tl.load(Tokens + row), 0), V - 1)
+    scale = tl.load(Scale + tok).to(tl.float32)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < RANK
+    vals = tl.load(Values + tok.to(tl.int64) * RANK + cols, mask, other=0.0).to(tl.float32)
+    tl.store(Output + row.to(tl.int64) * RANK + cols, (vals * scale).to(tl.bfloat16), mask)
+
+
+class PreparedRowScaledFP8MarkovEmbedding:
+    """Gather token rows from row-scaled E4M3 Markov embeddings into caller-owned BF16."""
+
+    def __init__(self, weight: RowScaledFP8MarkovWeight, ids, output, *, session, name):
+        if (not isinstance(weight, RowScaledFP8MarkovWeight)
+                or output.ndim != 2 or output.dtype != torch.bfloat16 or not output.is_contiguous()
+                or output.shape[1] != weight.in_features or output.device != weight.values.device):
+            raise ValueError("row-scaled FP8 Markov embedding requires contiguous BF16 [rows, rank] output")
+        self.weight, self.ids, self.output = weight, ids, output
+        self.kernel = None
+        record_numeric_tensor(weight.values)
+        record_numeric_tensor(weight.scale)
+        register_finalizer(session, self.prepare)
+
+    def prepare(self):
+        weight = self.weight
+        self.kernel = prepare_triton(_row_scaled_embedding_kernel,
+            (self.ids, weight.values, weight.scale, self.output),
+            (self.output.shape[0], 1, 1),
+            V=weight.out_features, RANK=weight.in_features,
+            BLOCK=triton.next_power_of_2(weight.in_features),
+            num_warps=4, enable_fp_fusion=False)
+
+    def __call__(self):
+        if self.kernel is None:
+            raise RuntimeError("row-scaled FP8 Markov embedding requires preparation")
+        self.kernel()
+        return self.output
 
 
 @triton.jit
@@ -153,8 +197,8 @@ def _row_scaled_projection(Source, Head, HeadScale, Output, V: tl.constexpr,
     block, row = tl.program_id(0), tl.program_id(1)
     token = block * BLOCK + tl.arange(0, BLOCK)
     inside = token < V
-    bias = _transition_bias(Source, Head, HeadScale, row, token, inside,
-                            RANK, CHUNK, BLOCK, True)
+    bias = _transition_bias(Source, Source, Head, HeadScale, row, token, inside,
+                            RANK, CHUNK, BLOCK, True, False)
     tl.store(Output + row * V + token, bias, inside)
 
 
@@ -183,7 +227,7 @@ class PreparedRowScaledFP8MarkovProjection:
             V=weight.out_features, RANK=weight.in_features, BLOCK=256, CHUNK=64,
             num_warps=4, enable_fp_fusion=False)
 
-    def __call__(self):
+    def __call__(self, source=None):
         if self.kernel is None:
             raise RuntimeError("row-scaled FP8 Markov projection requires preparation")
         self.kernel()
@@ -191,29 +235,22 @@ class PreparedRowScaledFP8MarkovProjection:
 
 
 @triton.jit
-def _markov_step(
+def _finish_markov_row(
+    row,
+    previous,
+    bias,
     Base,
-    Embed,
-    Head,
-    HeadScale,
-    Pending,
     Tokens,
     Scores,
     LseMax,
     LseSum,
     Bad,
-    PreviousMax,
-    PreviousArg,
     Maximum,
     Arg,
     Seeds,
     Offsets,
     Histogram,
     Slots,
-    Generations,
-    LiveRows,
-    Generation,
-    Status,
     Params,
     Grammar,
     GrammarEnabled,
@@ -221,44 +258,16 @@ def _markov_step(
     base_step_stride,
     hist_stride,
     mask_stride,
+    block,
+    token,
+    inside,
     V: tl.constexpr,
-    RANK: tl.constexpr,
     DEPTH: tl.constexpr,
     STEP: tl.constexpr,
     BLOCKS: tl.constexpr,
-    PAD: tl.constexpr,
     CAPACITY: tl.constexpr,
-    BATCH: tl.constexpr,
-    RUNNING: tl.constexpr,
     BLOCK: tl.constexpr,
-    CHUNK: tl.constexpr,
-    FP8: tl.constexpr,
 ):
-    block, row = tl.program_id(0), tl.program_id(1)
-    token = block * BLOCK + tl.arange(0, BLOCK)
-    inside = token < V
-    if STEP == 0:
-        previous = tl.load(Pending + row)
-    else:
-        previous = _previous(PreviousMax, PreviousArg, row, BLOCKS, PAD)
-        prior_block = tl.arange(0, PAD)
-        previous_maxima = tl.load(
-            LseMax + (row * DEPTH + STEP - 1) * BLOCKS + prior_block, prior_block < BLOCKS, other=-float("inf")
-        )
-        previous_bad = tl.load(Bad + (row * DEPTH + STEP - 1) * BLOCKS + prior_block, prior_block < BLOCKS, other=0)
-        previous_maximum = tl.max(previous_maxima, 0)
-        previous_valid = (
-            _row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING)
-            & (tl.sum(previous_bad.to(tl.int32), 0) == 0)
-            & (previous_maximum == previous_maximum)
-            & (tl.abs(previous_maximum) < float("inf"))
-        )
-        previous = tl.where(previous_valid, previous, 0)
-        if block == 0:
-            tl.store(Tokens + row * DEPTH + STEP - 1, previous)
-    previous = tl.minimum(tl.maximum(previous, 0), V - 1)
-    bias = _transition_bias(Embed, Head, HeadScale, previous, token, inside,
-                            RANK, CHUNK, BLOCK, FP8)
     score = (
         tl.load(Base + row * base_row_stride + STEP * base_step_stride + token, inside, other=0.0).to(tl.float32) + bias
     )
@@ -303,6 +312,625 @@ def _markov_step(
 
 
 @triton.jit
+def _resolve_prev_kernel(
+    Pending,
+    Tokens,
+    LseMax,
+    Bad,
+    PreviousMax,
+    PreviousArg,
+    Slots,
+    Generations,
+    LiveRows,
+    Generation,
+    Status,
+    V: tl.constexpr,
+    DEPTH: tl.constexpr,
+    STEP: tl.constexpr,
+    BLOCKS: tl.constexpr,
+    PAD: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    BATCH: tl.constexpr,
+    RUNNING: tl.constexpr,
+):
+    row = tl.program_id(0)
+    previous = _previous(PreviousMax, PreviousArg, row, BLOCKS, PAD)
+    prior_block = tl.arange(0, PAD)
+    previous_maxima = tl.load(
+        LseMax + (row * DEPTH + STEP - 1) * BLOCKS + prior_block, prior_block < BLOCKS, other=-float("inf")
+    )
+    previous_bad = tl.load(Bad + (row * DEPTH + STEP - 1) * BLOCKS + prior_block, prior_block < BLOCKS, other=0)
+    previous_maximum = tl.max(previous_maxima, 0)
+    previous_valid = (
+        _row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING)
+        & (tl.sum(previous_bad.to(tl.int32), 0) == 0)
+        & (previous_maximum == previous_maximum)
+        & (tl.abs(previous_maximum) < float("inf"))
+    )
+    previous = tl.where(previous_valid, previous, 0)
+    tl.store(Tokens + row * DEPTH + STEP - 1, previous)
+
+
+@triton.jit
+def _reduce_lse_kernel(
+    LseMax,
+    LseSum,
+    Bad,
+    Maximum,
+    Arg,
+    Tokens,
+    Valid,
+    OutMax,
+    OutTotal,
+    Slots,
+    Generations,
+    LiveRows,
+    Generation,
+    Status,
+    DEPTH: tl.constexpr,
+    ACTIVE_DEPTH: tl.constexpr,
+    BLOCKS: tl.constexpr,
+    PAD: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    BATCH: tl.constexpr,
+    RUNNING: tl.constexpr,
+):
+    row, step = tl.program_id(0), tl.program_id(1)
+    if ACTIVE_DEPTH < DEPTH:
+        if step >= ACTIVE_DEPTH:
+            tl.store(Tokens + row * DEPTH + step, 0)
+            tl.store(Valid + row * DEPTH + step, False)
+            return
+    partial = tl.arange(0, PAD)
+    maxima = tl.load(LseMax + (row * DEPTH + step) * BLOCKS + partial, partial < BLOCKS, other=-float("inf"))
+    sums = tl.load(LseSum + (row * DEPTH + step) * BLOCKS + partial, partial < BLOCKS, other=0.0)
+    bad = tl.load(Bad + (row * DEPTH + step) * BLOCKS + partial, partial < BLOCKS, other=0)
+    maximum = tl.max(maxima, 0)
+    total = tl.sum(tl.where(partial < BLOCKS, sums * tl.exp(maxima - maximum), 0.0), 0)
+    scores_valid = (
+        _row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING)
+        & (tl.sum(bad.to(tl.int32), 0) == 0)
+        & (maximum == maximum)
+        & (tl.abs(maximum) < float("inf"))
+    )
+    valid = scores_valid & (total > 0.0) & (total < float("inf"))
+    tl.store(OutMax + row * DEPTH + step, maximum)
+    tl.store(OutTotal + row * DEPTH + step, total)
+    tl.store(Valid + row * DEPTH + step, valid)
+    if step == ACTIVE_DEPTH - 1:
+        token_valid = scores_valid if ACTIVE_DEPTH < DEPTH else valid
+        tl.store(Tokens + row * DEPTH + step, tl.where(token_valid, _previous(Maximum, Arg, row, BLOCKS, PAD), 0))
+
+
+@triton.jit
+def _normalize_fast(
+    Scores,
+    OutMax,
+    OutTotal,
+    Valid,
+    V: tl.constexpr,
+    DEPTH: tl.constexpr,
+    ACTIVE_DEPTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    block, row, step = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    token = block * BLOCK + tl.arange(0, BLOCK)
+    inside = token < V
+    if ACTIVE_DEPTH < DEPTH:
+        if step >= ACTIVE_DEPTH:
+            tl.store(Scores + (row * DEPTH + step) * V + token, (token == 0).to(tl.float32), inside)
+            return
+    valid = tl.load(Valid + row * DEPTH + step)
+    maximum = tl.load(OutMax + row * DEPTH + step)
+    total = tl.load(OutTotal + row * DEPTH + step)
+    score = tl.load(Scores + (row * DEPTH + step) * V + token, inside, other=-float("inf"))
+    q = tl.exp(score - maximum) / total
+    tl.store(Scores + (row * DEPTH + step) * V + token, tl.where(valid, q, (token == 0).to(tl.float32)), inside)
+
+
+@triton.jit
+def _markov_step_batched(
+    Base,
+    Embed,
+    EmbedScale,
+    Head,
+    HeadScale,
+    Pending,
+    Tokens,
+    Scores,
+    LseMax,
+    LseSum,
+    Bad,
+    PreviousMax,
+    PreviousArg,
+    Maximum,
+    Arg,
+    Seeds,
+    Offsets,
+    Histogram,
+    Slots,
+    Generations,
+    LiveRows,
+    Generation,
+    Status,
+    Params,
+    Grammar,
+    GrammarEnabled,
+    base_row_stride,
+    base_step_stride,
+    hist_stride,
+    mask_stride,
+    V: tl.constexpr,
+    RANK: tl.constexpr,
+    DEPTH: tl.constexpr,
+    STEP: tl.constexpr,
+    BLOCKS: tl.constexpr,
+    PAD: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    BATCH: tl.constexpr,
+    RUNNING: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CHUNK: tl.constexpr,
+    FP8: tl.constexpr,
+    EMBED_FP8: tl.constexpr,
+):
+    block = tl.program_id(0)
+    r0 = tl.program_id(1) * 2
+    r1 = r0 + 1
+    token = block * BLOCK + tl.arange(0, BLOCK)
+    inside = token < V
+    if STEP == 0:
+        p0 = tl.minimum(tl.maximum(tl.load(Pending + r0), 0), V - 1)
+        p1 = tl.minimum(tl.maximum(tl.load(Pending + r1), 0), V - 1)
+    else:
+        p0 = tl.minimum(tl.maximum(tl.load(Tokens + r0 * DEPTH + STEP - 1), 0), V - 1)
+        p1 = tl.minimum(tl.maximum(tl.load(Tokens + r1 * DEPTH + STEP - 1), 0), V - 1)
+    if RANK >= 64:
+        acc = tl.zeros((BLOCK, 16), dtype=tl.float32)
+        cols = tl.arange(0, 16)
+        c0 = cols == 0
+        c1 = cols == 1
+        zeros_e = tl.full((CHUNK, 16), 0.0, tl.bfloat16)
+        for start in tl.static_range(0, RANK, CHUNK):
+            column = start + tl.arange(0, CHUNK)
+            weights = tl.load(Head + token[:, None].to(tl.int64) * RANK + column[None, :],
+                              inside[:, None], other=0.0).to(tl.bfloat16)
+            e0 = tl.load(Embed + p0.to(tl.int64) * RANK + column).to(tl.bfloat16)
+            e1 = tl.load(Embed + p1.to(tl.int64) * RANK + column).to(tl.bfloat16)
+            e = tl.where(c0[None, :], e0[:, None], tl.where(c1[None, :], e1[:, None], zeros_e))
+            acc = tl.dot(weights, e, acc, out_dtype=tl.float32)
+        b0 = tl.sum(tl.where(c0[None, :], acc, 0.0), axis=1)
+        b1 = tl.sum(tl.where(c1[None, :], acc, 0.0), axis=1)
+    else:
+        b0 = tl.full((BLOCK,), 0.0, tl.float32)
+        b1 = tl.full((BLOCK,), 0.0, tl.float32)
+        for start in tl.static_range(0, RANK, CHUNK):
+            column = start + tl.arange(0, CHUNK)
+            weights = tl.load(Head + token[:, None].to(tl.int64) * RANK + column[None, :],
+                              inside[:, None], other=0.0).to(tl.float32)
+            e0 = tl.load(Embed + p0.to(tl.int64) * RANK + column).to(tl.float32)
+            e1 = tl.load(Embed + p1.to(tl.int64) * RANK + column).to(tl.float32)
+            b0 += tl.sum(weights * e0[None, :], 1)
+            b1 += tl.sum(weights * e1[None, :], 1)
+    if FP8:
+        scale = tl.load(HeadScale + token, inside, other=0.0).to(tl.float32)
+        b0 *= scale
+        b1 *= scale
+    if EMBED_FP8:
+        b0 *= tl.load(EmbedScale + p0).to(tl.float32)
+        b1 *= tl.load(EmbedScale + p1).to(tl.float32)
+    _finish_markov_row(
+        r0, p0, b0, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
+        Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
+        base_row_stride, base_step_stride, hist_stride, mask_stride,
+        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+    )
+    _finish_markov_row(
+        r1, p1, b1, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
+        Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
+        base_row_stride, base_step_stride, hist_stride, mask_stride,
+        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+    )
+
+
+@triton.jit
+def _markov_step_batched4(
+    Base,
+    Embed,
+    EmbedScale,
+    Head,
+    HeadScale,
+    Pending,
+    Tokens,
+    Scores,
+    LseMax,
+    LseSum,
+    Bad,
+    PreviousMax,
+    PreviousArg,
+    Maximum,
+    Arg,
+    Seeds,
+    Offsets,
+    Histogram,
+    Slots,
+    Generations,
+    LiveRows,
+    Generation,
+    Status,
+    Params,
+    Grammar,
+    GrammarEnabled,
+    base_row_stride,
+    base_step_stride,
+    hist_stride,
+    mask_stride,
+    V: tl.constexpr,
+    RANK: tl.constexpr,
+    DEPTH: tl.constexpr,
+    STEP: tl.constexpr,
+    BLOCKS: tl.constexpr,
+    PAD: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    BATCH: tl.constexpr,
+    RUNNING: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CHUNK: tl.constexpr,
+    FP8: tl.constexpr,
+    EMBED_FP8: tl.constexpr,
+):
+    block = tl.program_id(0)
+    token = block * BLOCK + tl.arange(0, BLOCK)
+    inside = token < V
+    if STEP == 0:
+        p0 = tl.minimum(tl.maximum(tl.load(Pending + 0), 0), V - 1)
+        p1 = tl.minimum(tl.maximum(tl.load(Pending + 1), 0), V - 1)
+        p2 = tl.minimum(tl.maximum(tl.load(Pending + 2), 0), V - 1)
+        p3 = tl.minimum(tl.maximum(tl.load(Pending + 3), 0), V - 1)
+    else:
+        p0 = tl.minimum(tl.maximum(tl.load(Tokens + 0 * DEPTH + STEP - 1), 0), V - 1)
+        p1 = tl.minimum(tl.maximum(tl.load(Tokens + 1 * DEPTH + STEP - 1), 0), V - 1)
+        p2 = tl.minimum(tl.maximum(tl.load(Tokens + 2 * DEPTH + STEP - 1), 0), V - 1)
+        p3 = tl.minimum(tl.maximum(tl.load(Tokens + 3 * DEPTH + STEP - 1), 0), V - 1)
+    if RANK >= 64:
+        acc = tl.zeros((BLOCK, 16), dtype=tl.float32)
+        cols = tl.arange(0, 16)
+        c0 = cols == 0
+        c1 = cols == 1
+        c2 = cols == 2
+        c3 = cols == 3
+        zeros_e = tl.full((CHUNK, 16), 0.0, tl.bfloat16)
+        for start in tl.static_range(0, RANK, CHUNK):
+            column = start + tl.arange(0, CHUNK)
+            weights = tl.load(Head + token[:, None].to(tl.int64) * RANK + column[None, :],
+                              inside[:, None], other=0.0).to(tl.bfloat16)
+            e0 = tl.load(Embed + p0.to(tl.int64) * RANK + column).to(tl.bfloat16)
+            e1 = tl.load(Embed + p1.to(tl.int64) * RANK + column).to(tl.bfloat16)
+            e2 = tl.load(Embed + p2.to(tl.int64) * RANK + column).to(tl.bfloat16)
+            e3 = tl.load(Embed + p3.to(tl.int64) * RANK + column).to(tl.bfloat16)
+            e = tl.where(
+                c0[None, :], e0[:, None],
+                tl.where(
+                    c1[None, :], e1[:, None],
+                    tl.where(
+                        c2[None, :], e2[:, None],
+                        tl.where(c3[None, :], e3[:, None], zeros_e),
+                    ),
+                ),
+            )
+            acc = tl.dot(weights, e, acc, out_dtype=tl.float32)
+        b0 = tl.sum(tl.where(c0[None, :], acc, 0.0), axis=1)
+        b1 = tl.sum(tl.where(c1[None, :], acc, 0.0), axis=1)
+        b2 = tl.sum(tl.where(c2[None, :], acc, 0.0), axis=1)
+        b3 = tl.sum(tl.where(c3[None, :], acc, 0.0), axis=1)
+    else:
+        b0 = tl.full((BLOCK,), 0.0, tl.float32)
+        b1 = tl.full((BLOCK,), 0.0, tl.float32)
+        b2 = tl.full((BLOCK,), 0.0, tl.float32)
+        b3 = tl.full((BLOCK,), 0.0, tl.float32)
+        for start in tl.static_range(0, RANK, CHUNK):
+            column = start + tl.arange(0, CHUNK)
+            weights = tl.load(Head + token[:, None].to(tl.int64) * RANK + column[None, :],
+                              inside[:, None], other=0.0).to(tl.float32)
+            e0 = tl.load(Embed + p0.to(tl.int64) * RANK + column).to(tl.float32)
+            e1 = tl.load(Embed + p1.to(tl.int64) * RANK + column).to(tl.float32)
+            e2 = tl.load(Embed + p2.to(tl.int64) * RANK + column).to(tl.float32)
+            e3 = tl.load(Embed + p3.to(tl.int64) * RANK + column).to(tl.float32)
+            b0 += tl.sum(weights * e0[None, :], 1)
+            b1 += tl.sum(weights * e1[None, :], 1)
+            b2 += tl.sum(weights * e2[None, :], 1)
+            b3 += tl.sum(weights * e3[None, :], 1)
+    if FP8:
+        scale = tl.load(HeadScale + token, inside, other=0.0).to(tl.float32)
+        b0 *= scale
+        b1 *= scale
+        b2 *= scale
+        b3 *= scale
+    if EMBED_FP8:
+        b0 *= tl.load(EmbedScale + p0).to(tl.float32)
+        b1 *= tl.load(EmbedScale + p1).to(tl.float32)
+        b2 *= tl.load(EmbedScale + p2).to(tl.float32)
+        b3 *= tl.load(EmbedScale + p3).to(tl.float32)
+    _finish_markov_row(
+        0, p0, b0, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
+        Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
+        base_row_stride, base_step_stride, hist_stride, mask_stride,
+        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+    )
+    _finish_markov_row(
+        1, p1, b1, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
+        Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
+        base_row_stride, base_step_stride, hist_stride, mask_stride,
+        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+    )
+    _finish_markov_row(
+        2, p2, b2, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
+        Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
+        base_row_stride, base_step_stride, hist_stride, mask_stride,
+        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+    )
+    _finish_markov_row(
+        3, p3, b3, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
+        Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
+        base_row_stride, base_step_stride, hist_stride, mask_stride,
+        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+    )
+
+
+@triton.jit
+def _markov_step_batched8(
+    Base,
+    Embed,
+    EmbedScale,
+    Head,
+    HeadScale,
+    Pending,
+    Tokens,
+    Scores,
+    LseMax,
+    LseSum,
+    Bad,
+    PreviousMax,
+    PreviousArg,
+    Maximum,
+    Arg,
+    Seeds,
+    Offsets,
+    Histogram,
+    Slots,
+    Generations,
+    LiveRows,
+    Generation,
+    Status,
+    Params,
+    Grammar,
+    GrammarEnabled,
+    base_row_stride,
+    base_step_stride,
+    hist_stride,
+    mask_stride,
+    V: tl.constexpr,
+    RANK: tl.constexpr,
+    DEPTH: tl.constexpr,
+    STEP: tl.constexpr,
+    BLOCKS: tl.constexpr,
+    PAD: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    BATCH: tl.constexpr,
+    RUNNING: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CHUNK: tl.constexpr,
+    FP8: tl.constexpr,
+    EMBED_FP8: tl.constexpr,
+):
+    block = tl.program_id(0)
+    token = block * BLOCK + tl.arange(0, BLOCK)
+    inside = token < V
+    if STEP == 0:
+        p0 = tl.minimum(tl.maximum(tl.load(Pending + 0), 0), V - 1)
+        p1 = tl.minimum(tl.maximum(tl.load(Pending + 1), 0), V - 1)
+        p2 = tl.minimum(tl.maximum(tl.load(Pending + 2), 0), V - 1)
+        p3 = tl.minimum(tl.maximum(tl.load(Pending + 3), 0), V - 1)
+        p4 = tl.minimum(tl.maximum(tl.load(Pending + 4), 0), V - 1)
+        p5 = tl.minimum(tl.maximum(tl.load(Pending + 5), 0), V - 1)
+        p6 = tl.minimum(tl.maximum(tl.load(Pending + 6), 0), V - 1)
+        p7 = tl.minimum(tl.maximum(tl.load(Pending + 7), 0), V - 1)
+    else:
+        p0 = tl.minimum(tl.maximum(tl.load(Tokens + 0 * DEPTH + STEP - 1), 0), V - 1)
+        p1 = tl.minimum(tl.maximum(tl.load(Tokens + 1 * DEPTH + STEP - 1), 0), V - 1)
+        p2 = tl.minimum(tl.maximum(tl.load(Tokens + 2 * DEPTH + STEP - 1), 0), V - 1)
+        p3 = tl.minimum(tl.maximum(tl.load(Tokens + 3 * DEPTH + STEP - 1), 0), V - 1)
+        p4 = tl.minimum(tl.maximum(tl.load(Tokens + 4 * DEPTH + STEP - 1), 0), V - 1)
+        p5 = tl.minimum(tl.maximum(tl.load(Tokens + 5 * DEPTH + STEP - 1), 0), V - 1)
+        p6 = tl.minimum(tl.maximum(tl.load(Tokens + 6 * DEPTH + STEP - 1), 0), V - 1)
+        p7 = tl.minimum(tl.maximum(tl.load(Tokens + 7 * DEPTH + STEP - 1), 0), V - 1)
+    if RANK >= 64:
+        acc = tl.zeros((BLOCK, 16), dtype=tl.float32)
+        cols = tl.arange(0, 16)
+        c0 = cols == 0
+        c1 = cols == 1
+        c2 = cols == 2
+        c3 = cols == 3
+        c4 = cols == 4
+        c5 = cols == 5
+        c6 = cols == 6
+        c7 = cols == 7
+        zeros_e = tl.full((CHUNK, 16), 0.0, tl.bfloat16)
+        for start in tl.static_range(0, RANK, CHUNK):
+            column = start + tl.arange(0, CHUNK)
+            weights = tl.load(Head + token[:, None].to(tl.int64) * RANK + column[None, :],
+                              inside[:, None], other=0.0).to(tl.bfloat16)
+            e0 = tl.load(Embed + p0.to(tl.int64) * RANK + column).to(tl.bfloat16)
+            e1 = tl.load(Embed + p1.to(tl.int64) * RANK + column).to(tl.bfloat16)
+            e2 = tl.load(Embed + p2.to(tl.int64) * RANK + column).to(tl.bfloat16)
+            e3 = tl.load(Embed + p3.to(tl.int64) * RANK + column).to(tl.bfloat16)
+            e4 = tl.load(Embed + p4.to(tl.int64) * RANK + column).to(tl.bfloat16)
+            e5 = tl.load(Embed + p5.to(tl.int64) * RANK + column).to(tl.bfloat16)
+            e6 = tl.load(Embed + p6.to(tl.int64) * RANK + column).to(tl.bfloat16)
+            e7 = tl.load(Embed + p7.to(tl.int64) * RANK + column).to(tl.bfloat16)
+            e = tl.where(
+                c0[None, :], e0[:, None],
+                tl.where(
+                    c1[None, :], e1[:, None],
+                    tl.where(
+                        c2[None, :], e2[:, None],
+                        tl.where(
+                            c3[None, :], e3[:, None],
+                            tl.where(
+                                c4[None, :], e4[:, None],
+                                tl.where(
+                                    c5[None, :], e5[:, None],
+                                    tl.where(
+                                        c6[None, :], e6[:, None],
+                                        tl.where(c7[None, :], e7[:, None], zeros_e),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            acc = tl.dot(weights, e, acc, out_dtype=tl.float32)
+        if FP8:
+            scale = tl.load(HeadScale + token, inside, other=0.0).to(tl.float32)
+            acc *= scale[:, None]
+        for r_idx in tl.static_range(8):
+            pr = (
+                p0 if r_idx == 0 else (
+                p1 if r_idx == 1 else (
+                p2 if r_idx == 2 else (
+                p3 if r_idx == 3 else (
+                p4 if r_idx == 4 else (
+                p5 if r_idx == 5 else (
+                p6 if r_idx == 6 else p7))))))
+            )
+            br = tl.sum(tl.where((cols == r_idx)[None, :], acc, 0.0), axis=1)
+            if EMBED_FP8:
+                br *= tl.load(EmbedScale + pr).to(tl.float32)
+            _finish_markov_row(
+                r_idx, pr, br, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
+                Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
+                base_row_stride, base_step_stride, hist_stride, mask_stride,
+                block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+            )
+    else:
+        for r_idx in tl.static_range(8):
+            pr = (
+                p0 if r_idx == 0 else (
+                p1 if r_idx == 1 else (
+                p2 if r_idx == 2 else (
+                p3 if r_idx == 3 else (
+                p4 if r_idx == 4 else (
+                p5 if r_idx == 5 else (
+                p6 if r_idx == 6 else p7))))))
+            )
+            br = _transition_bias(Embed, EmbedScale, Head, HeadScale, pr, token, inside,
+                                  RANK, CHUNK, BLOCK, FP8, EMBED_FP8)
+            _finish_markov_row(
+                r_idx, pr, br, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
+                Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
+                base_row_stride, base_step_stride, hist_stride, mask_stride,
+                block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+            )
+
+
+@triton.jit
+def _markov_step(
+    Base,
+    Embed,
+    EmbedScale,
+    Head,
+    HeadScale,
+    Pending,
+    Tokens,
+    Scores,
+    LseMax,
+    LseSum,
+    Bad,
+    PreviousMax,
+    PreviousArg,
+    Maximum,
+    Arg,
+    Seeds,
+    Offsets,
+    Histogram,
+    Slots,
+    Generations,
+    LiveRows,
+    Generation,
+    Status,
+    Params,
+    Grammar,
+    GrammarEnabled,
+    base_row_stride,
+    base_step_stride,
+    hist_stride,
+    mask_stride,
+    V: tl.constexpr,
+    RANK: tl.constexpr,
+    DEPTH: tl.constexpr,
+    STEP: tl.constexpr,
+    BLOCKS: tl.constexpr,
+    PAD: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    BATCH: tl.constexpr,
+    RUNNING: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CHUNK: tl.constexpr,
+    FP8: tl.constexpr,
+    EMBED_FP8: tl.constexpr,
+):
+    block, row = tl.program_id(0), tl.program_id(1)
+    token = block * BLOCK + tl.arange(0, BLOCK)
+    inside = token < V
+    if STEP == 0:
+        previous = tl.load(Pending + row)
+    else:
+        previous = _previous(PreviousMax, PreviousArg, row, BLOCKS, PAD)
+        prior_block = tl.arange(0, PAD)
+        previous_maxima = tl.load(
+            LseMax + (row * DEPTH + STEP - 1) * BLOCKS + prior_block, prior_block < BLOCKS, other=-float("inf")
+        )
+        previous_bad = tl.load(Bad + (row * DEPTH + STEP - 1) * BLOCKS + prior_block, prior_block < BLOCKS, other=0)
+        previous_maximum = tl.max(previous_maxima, 0)
+        previous_valid = (
+            _row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING)
+            & (tl.sum(previous_bad.to(tl.int32), 0) == 0)
+            & (previous_maximum == previous_maximum)
+            & (tl.abs(previous_maximum) < float("inf"))
+        )
+        previous = tl.where(previous_valid, previous, 0)
+        if block == 0:
+            tl.store(Tokens + row * DEPTH + STEP - 1, previous)
+    previous = tl.minimum(tl.maximum(previous, 0), V - 1)
+    if RANK >= 64:
+        acc = tl.zeros((BLOCK, 16), dtype=tl.float32)
+        c0 = tl.arange(0, 16) == 0
+        zeros_e = tl.full((CHUNK, 16), 0.0, tl.bfloat16)
+        for start in tl.static_range(0, RANK, CHUNK):
+            column = start + tl.arange(0, CHUNK)
+            weights = tl.load(Head + token[:, None].to(tl.int64) * RANK + column[None, :],
+                              inside[:, None], other=0.0).to(tl.bfloat16)
+            emb = tl.load(Embed + previous.to(tl.int64) * RANK + column).to(tl.bfloat16)
+            e = tl.where(c0[None, :], emb[:, None], zeros_e)
+            acc = tl.dot(weights, e, acc, out_dtype=tl.float32)
+        bias = tl.sum(tl.where(c0[None, :], acc, 0.0), axis=1)
+        if FP8:
+            bias *= tl.load(HeadScale + token, inside, other=0.0).to(tl.float32)
+        if EMBED_FP8:
+            bias *= tl.load(EmbedScale + previous).to(tl.float32)
+    else:
+        bias = _transition_bias(Embed, EmbedScale, Head, HeadScale, previous, token, inside,
+                                RANK, CHUNK, BLOCK, FP8, EMBED_FP8)
+    _finish_markov_row(
+        row, previous, bias, Base, Tokens, Scores, LseMax, LseSum, Bad, Maximum, Arg,
+        Seeds, Offsets, Histogram, Slots, Params, Grammar, GrammarEnabled,
+        base_row_stride, base_step_stride, hist_stride, mask_stride,
+        block, token, inside, V, DEPTH, STEP, BLOCKS, CAPACITY, BLOCK,
+    )
+
+
+@triton.jit
 def _normalize(
     Scores,
     LseMax,
@@ -319,6 +947,7 @@ def _normalize(
     Status,
     V: tl.constexpr,
     DEPTH: tl.constexpr,
+    ACTIVE_DEPTH: tl.constexpr,
     BLOCKS: tl.constexpr,
     PAD: tl.constexpr,
     CAPACITY: tl.constexpr,
@@ -327,28 +956,35 @@ def _normalize(
     BLOCK: tl.constexpr,
 ):
     block, row, step = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    token = block * BLOCK + tl.arange(0, BLOCK)
+    if ACTIVE_DEPTH < DEPTH:
+        if step >= ACTIVE_DEPTH:
+            tl.store(Scores + (row * DEPTH + step) * V + token, (token == 0).to(tl.float32), token < V)
+            if block == 0:
+                tl.store(Tokens + row * DEPTH + step, 0)
+                tl.store(Valid + row * DEPTH + step, False)
+            return
     partial = tl.arange(0, PAD)
     maxima = tl.load(LseMax + (row * DEPTH + step) * BLOCKS + partial, partial < BLOCKS, other=-float("inf"))
     sums = tl.load(LseSum + (row * DEPTH + step) * BLOCKS + partial, partial < BLOCKS, other=0.0)
     bad = tl.load(Bad + (row * DEPTH + step) * BLOCKS + partial, partial < BLOCKS, other=0)
     maximum = tl.max(maxima, 0)
     total = tl.sum(tl.where(partial < BLOCKS, sums * tl.exp(maxima - maximum), 0.0), 0)
-    valid = (
+    scores_valid = (
         _row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING)
         & (tl.sum(bad.to(tl.int32), 0) == 0)
         & (maximum == maximum)
         & (tl.abs(maximum) < float("inf"))
-        & (total > 0.0)
-        & (total < float("inf"))
     )
-    token = block * BLOCK + tl.arange(0, BLOCK)
+    valid = scores_valid & (total > 0.0) & (total < float("inf"))
     score = tl.load(Scores + (row * DEPTH + step) * V + token, token < V, other=-float("inf"))
     q = tl.exp(score - maximum) / total
     tl.store(Scores + (row * DEPTH + step) * V + token, tl.where(valid, q, (token == 0).to(tl.float32)), token < V)
     if block == 0:
         tl.store(Valid + row * DEPTH + step, valid)
-        if step == DEPTH - 1:
-            tl.store(Tokens + row * DEPTH + step, tl.where(valid, _previous(Maximum, Arg, row, BLOCKS, PAD), 0))
+        if step == ACTIVE_DEPTH - 1:
+            token_valid = scores_valid if ACTIVE_DEPTH < DEPTH else valid
+            tl.store(Tokens + row * DEPTH + step, tl.where(token_valid, _previous(Maximum, Arg, row, BLOCKS, PAD), 0))
 
 
 class PreparedMarkovProposals:
@@ -362,7 +998,7 @@ class PreparedMarkovProposals:
     """
 
     @staticmethod
-    def scratch_layout(batch, depth, vocab, *, block=256):
+    def scratch_layout(batch, depth, vocab, *, block=128):
         blocks = triton.cdiv(vocab, block)
         return dict(
             maxima=((2, batch, blocks), torch.float32),
@@ -370,6 +1006,8 @@ class PreparedMarkovProposals:
             lse_max=((batch, depth, blocks), torch.float32),
             lse_sum=((batch, depth, blocks), torch.float32),
             bad=((batch, depth, blocks), torch.bool),
+            out_max=((batch, depth), torch.float32),
+            out_total=((batch, depth), torch.float32),
         )
 
     def __init__(
@@ -389,30 +1027,39 @@ class PreparedMarkovProposals:
         offsets,
         *,
         workspace=None,
+        proposal_capacity=None,
     ):
-        if base.ndim != 3:
+        if base.ndim != 3 or tokens.ndim != 2:
             raise ValueError("fused Markov logits require request, draft and vocabulary dimensions")
-        batch, depth, vocab = base.shape
+        batch, available, vocab = base.shape
+        depth = tokens.shape[1]
+        self.active_depth = depth if proposal_capacity is None else proposal_capacity
+        if type(self.active_depth) is not int or not 0 <= self.active_depth <= available <= depth:
+            raise ValueError("proposal capacity must fit the available logits and logical Markov block")
         _geometry(batch, depth + 1)
         fp8 = isinstance(head, RowScaledFP8MarkovWeight)
         values = head.values if fp8 else head
         scale = head.scale if fp8 else None
+        embed_fp8 = isinstance(embedding, RowScaledFP8MarkovWeight)
+        embed_values = embedding.values if embed_fp8 else embedding
+        embed_scale = embedding.scale if embed_fp8 else None
         if (
             base.dtype not in (torch.bfloat16, torch.float32)
             or base.stride(-1) != 1
             or not 1 <= depth < (1 << 31) - 1
             or not isinstance(values, torch.Tensor)
-            or embedding.shape != values.shape
+            or not isinstance(embed_values, torch.Tensor)
+            or embed_values.shape != values.shape
             or values.shape[0] != vocab
             or values.shape[1] % 64
             or values.dtype != (torch.float8_e4m3fn if fp8 else torch.bfloat16)
-            or embedding.dtype != torch.bfloat16
+            or embed_values.dtype != (torch.float8_e4m3fn if embed_fp8 else torch.bfloat16)
             or not values.is_contiguous()
-            or not embedding.is_contiguous()
+            or not embed_values.is_contiguous()
             or values.device != base.device
-            or embedding.device != base.device
+            or embed_values.device != base.device
             or base.stride(1) < vocab
-            or base.stride(0) < depth * base.stride(1)
+            or base.stride(0) < available * base.stride(1)
         ):
             raise ValueError(
                 "fused Markov proposals require strided BF16/FP32 logits and contiguous BF16 or row-scaled E4M3 tables"
@@ -430,15 +1077,20 @@ class PreparedMarkovProposals:
         ):
             _tensor(tensor, shape, dtype, base.device, name)
         self.base, self.embedding, self.head, self.pending = (base, embedding, head, pending)
+        self.embed_values, self.embed_scale = embed_values, embed_scale
         self.head_values, self.head_scale = values, scale
+        if embed_fp8:
+            record_numeric_tensor(embed_values)
+            record_numeric_tensor(embed_scale)
         if fp8:
             record_numeric_tensor(values)
             record_numeric_tensor(scale)
         self.tokens, self.probabilities, self.valid = tokens, probabilities, valid
         self.state, self.slots, self.generations, self.live_rows = (requests, slots, generations, live_rows)
         self.seeds, self.offsets = seeds, offsets
-        self.batch, self.depth, self.vocab, self.block = batch, depth, vocab, 256
-        self.scratch = bind_scratch(self.scratch_layout(batch, depth, vocab), device=base.device, workspace=workspace)
+        self.batch, self.depth, self.vocab, self.block = batch, depth, vocab, 128
+        self.scratch = bind_scratch(self.scratch_layout(batch, depth, vocab, block=self.block),
+                                    device=base.device, workspace=workspace)
         self.kernels = None
 
     def prepare(self):
@@ -446,9 +1098,12 @@ class PreparedMarkovProposals:
 
         b, d, v, block = self.batch, self.depth, self.vocab, self.block
         n = triton.cdiv(v, block)
+        rank = self.head_values.shape[1]
+        chunk = 128 if (b in (2, 4, 8) and rank >= 128 and rank % 128 == 0) else 64
+        step_warps = 2 if (b in (4, 8) and rank >= 256) else 4
         common = dict(
             V=v,
-            RANK=self.head_values.shape[1],
+            RANK=rank,
             DEPTH=d,
             BLOCKS=n,
             PAD=triton.next_power_of_2(n),
@@ -456,21 +1111,66 @@ class PreparedMarkovProposals:
             BATCH=b,
             RUNNING=RUNNING,
             BLOCK=block,
-            CHUNK=64,
+            CHUNK=chunk,
             FP8=self.head_scale is not None,
-            num_warps=4,
+            EMBED_FP8=self.embed_scale is not None,
+            num_warps=step_warps,
             enable_fp_fusion=False,
         )
         kernels = []
         s = self.scratch
-        for step in range(d):
+        self.pre_resolve = b in (4, 8) or (b > 1 and b % 2 == 0)
+        if b == 8:
+            step_kernel = _markov_step_batched8
+            step_grid = (n, 1, 1)
+        elif b == 4:
+            step_kernel = _markov_step_batched4
+            step_grid = (n, 1, 1)
+        elif b % 2 == 0:
+            step_kernel = _markov_step_batched
+            step_grid = (n, b // 2, 1)
+        else:
+            step_kernel = _markov_step
+            step_grid = (n, b, 1)
+        for step in range(self.active_depth):
             before, after = (step - 1) % 2, step % 2
+            if self.pre_resolve and step > 0:
+                kernels.append(
+                    prepare_triton(
+                        _resolve_prev_kernel,
+                        (
+                            self.pending,
+                            self.tokens,
+                            s["lse_max"],
+                            s["bad"],
+                            s["maxima"][before],
+                            s["arguments"][before],
+                            self.slots,
+                            self.generations,
+                            self.live_rows,
+                            self.state.generation,
+                            self.state.status,
+                        ),
+                        (b, 1, 1),
+                        V=v,
+                        DEPTH=d,
+                        STEP=step,
+                        BLOCKS=n,
+                        PAD=triton.next_power_of_2(n),
+                        CAPACITY=self.state.capacity,
+                        BATCH=b,
+                        RUNNING=RUNNING,
+                        num_warps=4,
+                        enable_fp_fusion=False,
+                    )
+                )
             kernels.append(
                 prepare_triton(
-                    _markov_step,
+                    step_kernel,
                     (
                         self.base,
-                        self.embedding,
+                        self.embed_values,
+                        self.embed_values if self.embed_scale is None else self.embed_scale,
                         self.head_values,
                         self.head_values if self.head_scale is None else self.head_scale,
                         self.pending,
@@ -499,42 +1199,94 @@ class PreparedMarkovProposals:
                         self.state.histogram.stride(0),
                         self.state.grammar_mask.stride(0),
                     ),
-                    (n, b, 1),
+                    step_grid,
                     STEP=step,
                     **common,
                 )
             )
-        kernels.append(
-            prepare_triton(
-                _normalize,
-                (
-                    self.probabilities,
-                    s["lse_max"],
-                    s["lse_sum"],
-                    s["bad"],
-                    s["maxima"][(d - 1) % 2],
-                    s["arguments"][(d - 1) % 2],
-                    self.tokens,
-                    self.valid,
-                    self.slots,
-                    self.generations,
-                    self.live_rows,
-                    self.state.generation,
-                    self.state.status,
-                ),
-                (n, b, d),
-                V=v,
-                DEPTH=d,
-                BLOCKS=n,
-                PAD=triton.next_power_of_2(n),
-                CAPACITY=self.state.capacity,
-                BATCH=b,
-                RUNNING=RUNNING,
-                BLOCK=block,
-                num_warps=4,
-                enable_fp_fusion=False,
+        if self.pre_resolve:
+            kernels.append(
+                prepare_triton(
+                    _reduce_lse_kernel,
+                    (
+                        s["lse_max"],
+                        s["lse_sum"],
+                        s["bad"],
+                        s["maxima"][(self.active_depth - 1) % 2],
+                        s["arguments"][(self.active_depth - 1) % 2],
+                        self.tokens,
+                        self.valid,
+                        s["out_max"],
+                        s["out_total"],
+                        self.slots,
+                        self.generations,
+                        self.live_rows,
+                        self.state.generation,
+                        self.state.status,
+                    ),
+                    (b, d, 1),
+                    DEPTH=d,
+                    ACTIVE_DEPTH=self.active_depth,
+                    BLOCKS=n,
+                    PAD=triton.next_power_of_2(n),
+                    CAPACITY=self.state.capacity,
+                    BATCH=b,
+                    RUNNING=RUNNING,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
             )
-        )
+            kernels.append(
+                prepare_triton(
+                    _normalize_fast,
+                    (
+                        self.probabilities,
+                        s["out_max"],
+                        s["out_total"],
+                        self.valid,
+                    ),
+                    (triton.cdiv(v, 256), b, d),
+                    V=v,
+                    DEPTH=d,
+                    ACTIVE_DEPTH=self.active_depth,
+                    BLOCK=256,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+            )
+        else:
+            kernels.append(
+                prepare_triton(
+                    _normalize,
+                    (
+                        self.probabilities,
+                        s["lse_max"],
+                        s["lse_sum"],
+                        s["bad"],
+                        s["maxima"][(self.active_depth - 1) % 2],
+                        s["arguments"][(self.active_depth - 1) % 2],
+                        self.tokens,
+                        self.valid,
+                        self.slots,
+                        self.generations,
+                        self.live_rows,
+                        self.state.generation,
+                        self.state.status,
+                    ),
+                    (n, b, d),
+                    V=v,
+                    DEPTH=d,
+                    ACTIVE_DEPTH=self.active_depth,
+                    BLOCKS=n,
+                    PAD=triton.next_power_of_2(n),
+                    CAPACITY=self.state.capacity,
+                    BATCH=b,
+                    RUNNING=RUNNING,
+                    BLOCK=block,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+            )
         self.kernels = tuple(kernels)
         self()
 

@@ -41,123 +41,123 @@ DRAFT_RNG_DOMAIN = 0x4D54505F44524146
 # Vocabulary-wide checks reduce each row in slices first, so compiled forwards spread
 # them over many programs instead of one serial program per row.
 VOCABULARY_SLICES = 128
+_SCORE_BLOCK = 4096
 
 
 @triton.jit
-def _prepare_speculative_meta_kernel(Safe, Live, Candidates, TopK, Params, GrammarEnabled, GrammarCounts,
-                                     PackedTopK, PackedTopP, RowFlags, Maximum,
-                                     cand_stride, param_stride,
-                                     WIDTH: tl.constexpr, VOCAB: tl.constexpr, PREFIX_OFFSET: tl.constexpr,
-                                     INDICES: tl.constexpr, MASK_ROWS: tl.constexpr, COND_GRAMMAR: tl.constexpr):
-    idx = tl.program_id(0)
-    b = idx // WIDTH
-    w = idx % WIDTH
-    s = tl.load(Safe + b).to(tl.int64)
-    lv = tl.load(Live + b).to(tl.int1) != 0
-    pref = w + PREFIX_OFFSET
-    p_valid = True
-    for j in tl.static_range(0, INDICES):
-        if j < pref:
-            cid = tl.load(Candidates + b * cand_stride + j)
-            p_valid = p_valid & (cid >= 0) & (cid < VOCAB)
-    g_en = tl.load(GrammarEnabled + s).to(tl.int32) != 0
-    if COND_GRAMMAR:
-        g_cnt = tl.load(GrammarCounts + s).to(tl.int32)
-        g_ok = (~g_en) | ((pref < g_cnt) & (g_cnt <= MASK_ROWS))
+def _target_scores_kernel(
+    Logits, Histogram, Candidates, Slots, Params, GrammarMask, GrammarEnabled,
+    Scores, BlockMax,
+    hist_stride, mask_row_stride, mask_col_stride, candidate_stride,
+    CAPACITY: tl.constexpr, WIDTH: tl.constexpr, V: tl.constexpr,
+    PREFIX_OFFSET: tl.constexpr, MAX_PREFIX: tl.constexpr,
+    HAS_3D_GRAMMAR: tl.constexpr, BLOCK: tl.constexpr, BLOCKS: tl.constexpr,
+):
+    pid0 = tl.program_id(0)
+    block = tl.program_id(1)
+    row = pid0 // WIDTH
+    col = pid0 % WIDTH
+    prefix = col + PREFIX_OFFSET
+    safe = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
+    token = block * BLOCK + tl.arange(0, BLOCK)
+    inside = token < V
+    score = tl.load(Logits + pid0.to(tl.int64) * V + token, mask=inside, other=0.).to(tl.float32)
+    temperature = tl.load(Params + safe * 6)
+    repetition = tl.load(Params + safe * 6 + 3)
+    presence = tl.load(Params + safe * 6 + 4)
+    frequency = tl.load(Params + safe * 6 + 5)
+    neutral = (
+        (repetition == 1.)
+        & (presence.to(tl.int32, bitcast=True) == 0)
+        & (frequency.to(tl.int32, bitcast=True) == 0)
+    )
+    if not neutral:
+        count = tl.load(Histogram + safe * hist_stride + token, mask=inside, other=0)
+        for idx in tl.static_range(MAX_PREFIX):
+            if idx < prefix:
+                cand = tl.load(Candidates + row * candidate_stride + idx)
+                count += ((token == cand) & (cand >= 0) & (cand < V)).to(tl.int32)
+        adjusted = tl.where(score > 0, tl.math.div_rn(score, repetition), score * repetition)
+        score = tl.where(count > 0, adjusted, score)
+        score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
+    score = tl.math.div_rn(score, tl.where(temperature > 0, temperature, 1.))
+    if tl.load(GrammarEnabled + safe) != 0:
+        if HAS_3D_GRAMMAR:
+            word = tl.load(
+                GrammarMask + safe * mask_row_stride + prefix.to(tl.int64) * mask_col_stride + token // 32,
+                mask=inside, other=0,
+            )
+        else:
+            word = tl.load(GrammarMask + safe * mask_row_stride + token // 32, mask=inside, other=0)
+        score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
+    tl.store(Scores + pid0.to(tl.int64) * V + token, score, mask=inside)
+    has_nan = tl.max((inside & (score != score)).to(tl.int32), 0)
+    maximum = tl.where(has_nan != 0, float("nan"), tl.max(tl.where(inside, score, -float("inf")), 0))
+    tl.store(BlockMax + pid0 * BLOCKS + block, maximum)
+
+
+@triton.jit
+def _selected_row(Slots, Generations, Generation, live_rows, row, CAPACITY: tl.constexpr, BATCH: tl.constexpr):
+    slot = tl.load(Slots + row).to(tl.int64)
+    safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
+    selected = (row < live_rows) & (live_rows >= 0) & (live_rows <= BATCH) & (slot >= 0) & (slot < CAPACITY)
+    return selected & (tl.load(Generation + safe) == tl.load(Generations + row)), slot, safe
+
+
+@triton.jit
+def _target_scores_finish(
+    BlockMax, Candidates, Slots, Generations, LiveRows, Generation, Status, TopK,
+    Params, GrammarEnabled, GrammarMaskCount, Maximum, Valid, PackedTopK, PackedTopP,
+    candidate_stride, CAPACITY: tl.constexpr, BATCH: tl.constexpr, WIDTH: tl.constexpr,
+    V: tl.constexpr, PREFIX_OFFSET: tl.constexpr, MAX_PREFIX: tl.constexpr,
+    HAS_3D_GRAMMAR: tl.constexpr, GRAMMAR_ROWS: tl.constexpr,
+    BLOCKS: tl.constexpr, BLOCK_COUNT: tl.constexpr, RUNNING_STATE: tl.constexpr,
+):
+    pid0 = tl.program_id(0)
+    row = pid0 // WIDTH
+    col = pid0 % WIDTH
+    prefix = col + PREFIX_OFFSET
+    block = tl.arange(0, BLOCK_COUNT)
+    maxima = tl.load(BlockMax + pid0 * BLOCKS + block, mask=block < BLOCKS, other=-float("inf"))
+    has_nan = tl.max(((block < BLOCKS) & (maxima != maxima)).to(tl.int32), 0)
+    maximum = tl.where(has_nan != 0, float("nan"), tl.max(maxima, 0))
+    live_rows = tl.load(LiveRows)
+    selected, slot, safe = _selected_row(Slots, Generations, Generation, live_rows, row, CAPACITY, BATCH)
+    sharing = 0
+    for other in tl.static_range(BATCH):
+        other_selected, other_slot, _ = _selected_row(Slots, Generations, Generation, live_rows, other, CAPACITY, BATCH)
+        sharing += (other_selected & (other_slot == slot)).to(tl.int32)
+    live = selected & (sharing <= 1) & (tl.load(Status + safe) == RUNNING_STATE)
+    prefix_valid = True
+    for idx in tl.static_range(MAX_PREFIX):
+        if idx < prefix:
+            cand = tl.load(Candidates + row * candidate_stride + idx)
+            prefix_valid &= (cand >= 0) & (cand < V)
+    finite = (maximum == maximum) & (tl.abs(maximum) < float("inf"))
+    valid = live & prefix_valid & finite
+    gram_en = tl.load(GrammarEnabled + safe) != 0
+    if HAS_3D_GRAMMAR:
+        cnt = tl.load(GrammarMaskCount + safe)
+        valid &= (~gram_en) | ((prefix < cnt) & (cnt <= GRAMMAR_ROWS))
     elif WIDTH > 1:
-        g_ok = (~g_en) | (pref == 0)
-    else:
-        g_ok = True
-    pre_ok = lv & p_valid & g_ok
-    tk = tl.load(TopK + s).to(tl.int32)
-    tk_out = tl.where(tk > 0, tk, VOCAB)
-    tp_out = tl.load(Params + b * param_stride + 1).to(tl.float32)
-    tl.store(PackedTopK + idx, tk_out)
-    tl.store(PackedTopP + idx, tp_out)
-    tl.store(RowFlags + idx * 3, tl.where(pre_ok, 1, 0))
-    tl.store(RowFlags + idx * 3 + 1, 0)
-    tl.store(RowFlags + idx * 3 + 2, 0)
-    tl.store(Maximum + idx, float('-inf'))
+        valid &= (~gram_en) | (prefix == 0)
+    tl.store(Maximum + pid0, maximum)
+    tl.store(Valid + pid0, valid)
+    top_k = tl.load(TopK + safe)
+    tl.store(PackedTopK + pid0, tl.where(top_k > 0, top_k, V))
+    tl.store(PackedTopP + pid0, tl.load(Params + safe * 6 + 1))
 
 
 @triton.jit
-def _prepare_speculative_scores_kernel(Logits, Histogram, Candidates, Safe, Params, GrammarEnabled, GrammarMasks,
-                                       RowFlags, ScoresOut, Maximum,
-                                       log_b_stride, log_w_stride, hist_stride, cand_stride, param_stride,
-                                       gm_s_stride, gm_r_stride,
-                                       WIDTH: tl.constexpr, VOCAB: tl.constexpr, PREFIX_OFFSET: tl.constexpr,
-                                       INDICES: tl.constexpr, COND_GRAMMAR: tl.constexpr,
-                                       WRITE_DUMMY: tl.constexpr, BLOCK: tl.constexpr):
-    idx = tl.program_id(0)
-    blk = tl.program_id(1)
-    cols = blk * BLOCK + tl.arange(0, BLOCK)
-    mask = cols < VOCAB
-    b = idx // WIDTH
-    w = idx % WIDTH
-    pre_ok = tl.load(RowFlags + idx * 3) != 0
-    if WRITE_DUMMY and (not pre_ok):
-        dummy = tl.where(cols == 0, 0.0, float('-inf'))
-        tl.store(ScoresOut + (b * WIDTH + w) * VOCAB + cols, dummy, mask=mask)
+def _mask_invalid_scores(Scores, Valid, V: tl.constexpr, BLOCK: tl.constexpr):
+    pid0 = tl.program_id(0)
+    if tl.load(Valid + pid0) != 0:
         return
-    s = tl.load(Safe + b).to(tl.int64)
-    pref = w + PREFIX_OFFSET
-    cnt = tl.load(Histogram + s * hist_stride + cols.to(tl.int64), mask=mask, other=0.0).to(tl.float32)
-    for j in tl.static_range(0, INDICES):
-        if j < pref:
-            cid = tl.load(Candidates + b * cand_stride + j)
-            if (cid >= 0) & (cid < VOCAB):
-                cnt = cnt + tl.where(cols.to(tl.int64) == cid, 1.0, 0.0)
-    p_base = Params + b * param_stride
-    temp = tl.load(p_base + 0).to(tl.float32)
-    penalty = tl.load(p_base + 3).to(tl.float32)
-    p_pres = tl.load(p_base + 4).to(tl.float32)
-    p_freq = tl.load(p_base + 5).to(tl.float32)
-    sc = tl.load(Logits + b * log_b_stride + w * log_w_stride + cols.to(tl.int64), mask=mask, other=float('-inf')).to(tl.float32)
-    # IEEE division and, with FMA contraction disabled at the launch, the unfused order of operations
-    # reproduce the ATen score chain bit for bit, as the draft score program does.
-    adj = tl.where(sc > 0.0, tl.math.div_rn(sc, penalty), sc * penalty)
-    has_cnt = cnt > 0.0
-    sc = tl.where(has_cnt, adj, sc)
-    sc = sc - tl.where(has_cnt, 1.0, 0.0) * p_pres - cnt * p_freq
-    sc = tl.math.div_rn(sc, tl.where(temp > 0.0, temp, 1.0))
-    g_en = tl.load(GrammarEnabled + s).to(tl.int32) != 0
-    if g_en:
-        g_row = pref if COND_GRAMMAR else 0
-        words = tl.load(GrammarMasks + s * gm_s_stride + g_row * gm_r_stride + (cols >> 5), mask=mask, other=0)
-        allowed = ((words >> (cols & 31)) & 1) != 0
-        sc = tl.where(allowed, sc, float('-inf'))
-    tl.store(ScoresOut + (b * WIDTH + w) * VOCAB + cols, sc, mask=mask)
-    valid_sc = tl.where(mask, sc, float('-inf'))
-    bmax = tl.max(valid_sc, axis=0)
-    tl.atomic_max(Maximum + idx, bmax)
-    if bmax > float('-inf'):
-        tl.atomic_or(RowFlags + idx * 3 + 1, 1)
-    # The block maximum drops NaN scores; amax returns NaN for a row that holds one.
-    nan = tl.sum(tl.where(mask & (sc != sc), 1, 0), axis=0)
-    if nan > 0:
-        tl.atomic_or(RowFlags + idx * 3 + 2, 1)
-
-
-@triton.jit
-def _finalize_speculative_valid_kernel(RowFlags, ValidOut, ScoresOut, Maximum,
-                                       VOCAB: tl.constexpr, WRITE_DUMMY: tl.constexpr, BLOCK: tl.constexpr):
-    idx = tl.program_id(0)
-    pre_ok = tl.load(RowFlags + idx * 3) != 0
-    has_fin = tl.load(RowFlags + idx * 3 + 1) != 0
-    has_nan = tl.load(RowFlags + idx * 3 + 2) != 0
-    maximum = tl.load(Maximum + idx)
-    if has_nan:
-        tl.store(Maximum + idx, float('nan'))
-    # A finite row maximum: a score above -inf, no NaN and no +inf.
-    is_valid = pre_ok & has_fin & (~has_nan) & (maximum < float('inf'))
-    tl.store(ValidOut + idx, is_valid)
-    if WRITE_DUMMY and pre_ok and (not is_valid):
-        c = 0
-        while c < VOCAB:
-            cols = c + tl.arange(0, BLOCK)
-            m = cols < VOCAB
-            tl.store(ScoresOut + idx * VOCAB + cols, tl.where(cols == 0, 0.0, float('-inf')), mask=m)
-            c += BLOCK
+    block = tl.program_id(1)
+    token = block * BLOCK + tl.arange(0, BLOCK)
+    inside = token < V
+    val = tl.where(token == 0, 0., -float("inf"))
+    tl.store(Scores + pid0.to(tl.int64) * V + token, val, mask=inside)
 
 
 def _sliced(values: torch.Tensor) -> torch.Tensor:
@@ -250,7 +250,7 @@ class PreparedSpeculativeDistributions:
             probabilities=((batch, width, vocab), torch.float32),
             maximum=((batch, width), torch.float32), valid=((batch, width), torch.bool),
             packed_top_k=((batch * width,), torch.int32), packed_top_p=((batch * width,), torch.float32),
-            row_flags=((batch * width * 3,), torch.int32))
+            block_max=((batch * width, triton.cdiv(vocab, _SCORE_BLOCK)), torch.float32))
 
     def __init__(self, logits, requests, slots, generations, live_rows, candidate_prefix_ids,
                  *, prefix_offset=0, grammar_masks=None, grammar_mask_count=None, workspace=None):
@@ -292,30 +292,81 @@ class PreparedSpeculativeDistributions:
     def prepare_scores(self, *, write_dummy_invalid: bool = False):
         state = self.state
         batch, width, vocab = self.logits.shape
+        if self.logits.device.type == "cuda":
+            blocks = triton.cdiv(vocab, _SCORE_BLOCK)
+            block_count = max(16, triton.next_power_of_2(blocks))
+            max_prefix = width - 1 + self.prefix_offset
+            has_3d = self.grammar_masks is not None
+            gmask = self.grammar_masks if has_3d else state.grammar_mask
+            gcount = self.grammar_mask_count if has_3d else self.slots
+            g_row_stride = gmask.stride(0)
+            g_col_stride = gmask.stride(1) if has_3d else 0
+            g_rows = gmask.shape[1] if has_3d else 0
+            torch.library.wrap_triton(_target_scores_kernel)[(batch * width, blocks)](
+                self.logits, state.histogram, self.candidates, self.slots, state.parameters,
+                gmask, state.grammar_enabled, self.scores, self.block_max,
+                state.histogram.stride(0), g_row_stride, g_col_stride, self.candidates.stride(0),
+                CAPACITY=state.capacity, WIDTH=width, V=vocab,
+                PREFIX_OFFSET=self.prefix_offset, MAX_PREFIX=max_prefix,
+                HAS_3D_GRAMMAR=has_3d, BLOCK=_SCORE_BLOCK, BLOCKS=blocks,
+                enable_fp_fusion=False,
+            )
+            torch.library.wrap_triton(_target_scores_finish)[(batch * width,)](
+                self.block_max, self.candidates, self.slots, self.generations, self.live_rows,
+                state.generation, state.status, state.top_k, state.parameters,
+                state.grammar_enabled, gcount,
+                self.maximum, self.valid, self.packed_top_k, self.packed_top_p,
+                self.candidates.stride(0), CAPACITY=state.capacity, BATCH=batch,
+                WIDTH=width, V=vocab, PREFIX_OFFSET=self.prefix_offset,
+                MAX_PREFIX=max_prefix, HAS_3D_GRAMMAR=has_3d, GRAMMAR_ROWS=g_rows,
+                BLOCKS=blocks, BLOCK_COUNT=block_count, RUNNING_STATE=RUNNING,
+            )
+            if write_dummy_invalid:
+                torch.library.wrap_triton(_mask_invalid_scores)[(batch * width, blocks)](
+                    self.scores, self.valid, V=vocab, BLOCK=_SCORE_BLOCK,
+                )
+            safe = self.slots.long().clamp(0, state.capacity - 1)
+            return safe, state.parameters[safe]
         safe, live = _live(state, self.slots, self.generations, self.live_rows, self.rows)
+        counts = state.histogram[safe, None, :].clone()
+        prefix = self.columns + self.prefix_offset
+        prefix_valid = torch.ones_like(self.valid)
+        for idx in range(width - 1 + self.prefix_offset):
+            cand = self.candidates[:, idx]
+            active = idx < prefix
+            prefix_valid &= (~active[None, :]) | ((cand >= 0) & (cand < vocab))[:, None]
+            in_range = cand.clamp(0, vocab - 1)
+            counts += (((self.vocab_ids[None, None, :] == in_range[:, None, None])
+                        & active[None, :, None] & ((cand >= 0) & (cand < vocab))[:, None, None]).to(counts.dtype))
         params = state.parameters[safe]
-        indices = width - 1 + self.prefix_offset
-        has_cond_grammar = self.grammar_masks is not None
-        g_masks = self.grammar_masks if has_cond_grammar else state.grammar_mask[:, None, :]
-        g_counts = self.grammar_mask_count if has_cond_grammar else self.slots
-        n_rows = batch * width
-        torch.library.wrap_triton(_prepare_speculative_meta_kernel)[(n_rows,)](
-            safe, live, self.candidates, state.top_k, params, state.grammar_enabled, g_counts,
-            self.packed_top_k, self.packed_top_p, self.row_flags, self.maximum,
-            self.candidates.stride(0), params.stride(0),
-            width, vocab, self.prefix_offset, indices, g_masks.shape[1], has_cond_grammar,
-            num_warps=1)
-        block = 1024
-        torch.library.wrap_triton(_prepare_speculative_scores_kernel)[(n_rows, triton.cdiv(vocab, block))](
-            self.logits, state.histogram, self.candidates, safe, params, state.grammar_enabled, g_masks,
-            self.row_flags, self.scores, self.maximum,
-            self.logits.stride(0), self.logits.stride(1), state.histogram.stride(0),
-            self.candidates.stride(0), params.stride(0), g_masks.stride(0), g_masks.stride(1),
-            width, vocab, self.prefix_offset, indices, has_cond_grammar, write_dummy_invalid, block,
-            num_warps=4, enable_fp_fusion=False)
-        torch.library.wrap_triton(_finalize_speculative_valid_kernel)[(n_rows,)](
-            self.row_flags, self.valid, self.scores, self.maximum,
-            vocab, write_dummy_invalid, block, num_warps=4)
+        temp = params[:, 0:1, None]
+        rep = params[:, 3:4, None]
+        pres = params[:, 4:5, None]
+        freq = params[:, 5:6, None]
+        sc = self.logits.float()
+        has_cnt = counts > 0
+        sc = torch.where(has_cnt, torch.where(sc > 0, sc / rep, sc * rep), sc)
+        sc = sc - has_cnt.float() * pres - counts.float() * freq
+        sc = sc / torch.where(temp > 0, temp, 1.0)
+        g_en = state.grammar_enabled[safe] != 0
+        if self.grammar_masks is not None:
+            g_cnt = self.grammar_mask_count[safe]
+            g_ok = (~g_en[:, None]) | ((prefix[None, :] < g_cnt[:, None]) & (g_cnt[:, None] <= self.grammar_masks.shape[1]))
+            words = self.grammar_masks[safe[:, None], prefix[None, :].clamp(max=self.grammar_masks.shape[1] - 1)]
+        else:
+            g_ok = (~g_en[:, None]) | (prefix[None, :] == 0) if width > 1 else torch.ones_like(self.valid)
+            words = state.grammar_mask[safe, None, :]
+        allowed = ((words[:, :, self.vocab_ids // 32] >> (self.vocab_ids % 32)) & 1) != 0
+        sc = torch.where(g_en[:, None, None] & ~allowed, -torch.inf, sc)
+        self.scores.copy_(sc)
+        self.maximum.copy_(self.scores.amax(-1))
+        self.valid.copy_(live[:, None] & prefix_valid & g_ok & torch.isfinite(self.maximum))
+        top_k = state.top_k[safe]
+        self.packed_top_k.copy_(torch.where(top_k > 0, top_k, vocab)[:, None].expand(batch, width).reshape(-1))
+        self.packed_top_p.copy_(params[:, 1:2].expand(batch, width).reshape(-1))
+        if write_dummy_invalid:
+            dummy = torch.where(self.vocab_ids == 0, 0.0, -torch.inf)
+            self.scores.copy_(torch.where(self.valid[:, :, None], self.scores, dummy))
         return safe, params
 
     def prepare(self):

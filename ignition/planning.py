@@ -296,6 +296,7 @@ class Plan:
     image_concurrency: int = 0
     # The recipe's eligible BF16 projections load as MXFP8 when the plan asks for it.
     online_mxfp8: bool = False
+    online_mxfp8_scope: str | None = None
     # The plan prepares no vision encoder and serves text requests only.
     language_model_only: bool = False
     # MoonViT preparation layout: the deployed selection, or an explicit nine-rank FP32 reduction.
@@ -304,15 +305,22 @@ class Plan:
     prefill_graph_capacities: tuple[int, ...] | None = None
 
     def __post_init__(self):
+        if self.online_mxfp8_scope is None:
+            object.__setattr__(self, "online_mxfp8_scope",
+                               self.recipe.online_mxfp8_scope if self.online_mxfp8 else "all")
+        if self.online_mxfp8_scope not in self.recipe.online_mxfp8_scopes:
+            raise UsageError("online MXFP8 scope is not supported by the recipe")
+        if self.online_mxfp8_scope != "all" and not self.online_mxfp8:
+            raise UsageError("online MXFP8 scope requires --online-mxfp8")
         if self.prefill_reduction in ("fp32-side-pipeline", "fp32-side-ordered") and self.prefill_context_parallel_size != 9:
             raise UsageError("side prefill requires the nine-rank Kimi DSA layout")
         if type(self.prefill_context_parallel_size) is not int or self.prefill_context_parallel_size not in (1, 9):
             raise UsageError("--prefill-context-parallel-size must be 1 or 9")
         if self.prefill_context_parallel_size == 9 and (
-                self.recipe.name != "kimi31" or self.world_size != 9 or self.effective_context_parallel_size != 3
+                self.recipe.name != "kimi31" or self.world_size != 9 or self.effective_context_parallel_size not in (3, 9)
                 or self.prefill_chunk != 4608 or not self.stream_overlap
                 or self.prefill_gather != "ring" or self.prefill_reduction not in ("bf16-direct", "fp32-side-pipeline", "fp32-side-ordered")):
-            raise UsageError("nine-way Kimi K3.1 DSA prefill requires TP9/DCP3, a 4608-row chunk, stream overlap, ring gather and bf16-direct or fp32-side reduction")
+            raise UsageError("nine-way Kimi K3.1 DSA prefill requires TP9 with DCP3 or DCP9, a 4608-row chunk, stream overlap, ring gather and bf16-direct or fp32-side reduction")
         if self.context_parallel_size is not None:
             dcp = self.context_parallel_size
             if type(dcp) is not int or dcp < 1:
@@ -548,18 +556,21 @@ class Plan:
             "prefill_gather": self.prefill_gather,
             "tuning_gpus": [gpu.index for gpu in self.tuning_gpus],
             "speculative_token_capacity": self.speculative_token_capacity,
-            "online_mxfp8": self.online_mxfp8, "language_model_only": self.language_model_only,
+            "online_mxfp8": self.online_mxfp8, "online_mxfp8_scope": self.online_mxfp8_scope, "language_model_only": self.language_model_only,
             "vision_layout": self.vision_layout,
             **({} if not self.vision_reduction_bytes
                else {"vision_reduction_bytes": self.vision_reduction_bytes}),
             "speculation": None if self.speculation is None else {
                 "draft_tokens": self.speculation.draft_tokens, "adaptive": self.speculation.adaptive,
+                "mtp_only": self.speculation.mtp_only,
                 **({} if self.speculation.method is None else {"method": self.speculation.method}),
                 "packed_verification": self.speculation.packed_verification,
                 "draft_prefix_selection": self.speculation.draft_prefix_selection,
                 **({} if self.speculation.draft_temperature is None else
                    {"draft_temperature": self.speculation.draft_temperature}),
                 "draft_head_quantization": self.speculation.draft_head_quantization,
+                **({} if self.speculation.draft_body_quantization is None else {
+                    "draft_body_quantization": self.speculation.draft_body_quantization}),
                 "markov_head_quantization": self.speculation.markov_head_quantization,
                 "vocabulary_parallel_sampling": self.speculation.vocabulary_parallel_sampling,
                 **({"block_verification": True} if self.speculation.block_verification else {}),
@@ -589,7 +600,7 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, concur
         mixed_prefill: bool = False, prompt_logprobs: bool = False,
         expert_scale_compression: str | None = None, roce_ring: bool = False,
         roce_chain: bool = False,
-        image_concurrency: int | None = None, online_mxfp8: bool = False,
+        image_concurrency: int | None = None, online_mxfp8: bool = False, online_mxfp8_scope: str | None = None,
         language_model_only: bool = False, mla_compute_mode: str | None = None,
         prefill_reduction: str = "fp32-owner-packet", prefill_gather: str = "kernel",
         vision_layout: str = "replicated") -> Plan:
@@ -623,6 +634,12 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, concur
             if value is not None and value not in getattr(recipe, f"{head}_head_quantizations"):
                 raise UsageError(f"--{head}-head-quantization {value}: {checkpoint.alias}"
                                  " does not prepare this proposal head format")
+        body = speculation.draft_body_quantization
+        if body is not None and body not in recipe.draft_body_quantizations:
+            raise UsageError(f"--draft-body-quantization {body}: {checkpoint.alias}"
+                             " does not prepare this draft body format")
+        if body is not None and speculation.method not in ("dflash2", "dspark"):
+            raise UsageError("--draft-body-quantization requires --speculative-method dflash2 or dspark")
     if expert_scale_compression is not None and expert_scale_compression not in checkpoint.scale_compressed_device_bytes:
         raise UsageError(f"--expert-scale-compression {expert_scale_compression}: {checkpoint.alias}"
                          " does not prepare this scale encoding")
@@ -639,11 +656,12 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, concur
         except ValueError as error:
             raise UsageError(f"--speculative-graph-budget: {error}") from error
     costs = recipe.costs(len(gpus), speculation, checkpoint)
+    resolved_scope = (recipe.online_mxfp8_scope if online_mxfp8 else "all") if online_mxfp8_scope is None else online_mxfp8_scope
     pcp_weights = pcp_workspace = 0
     if prefill_context_parallel_size == 9:
         # The prefill owner keeps all query and KV expansion weights alongside its decode shard.
         query_elements = 96 * 192 * 1536
-        query_bytes = query_elements * 33 // 32 if online_mxfp8 else 2 * query_elements
+        query_bytes = query_elements * 33 // 32 if (online_mxfp8 and resolved_scope == "all") else 2 * query_elements
         pcp_weights = 24 * (query_bytes + 96 * 256 * 512 * 2)
         pcp_workspace = (32 << 20)  # receive staging, private owned selections and readiness exchange
     plan = Plan(recipe, checkpoint, gpus, concurrency, recipe.prefill_chunk if prefill_chunk is None else prefill_chunk,
@@ -660,6 +678,7 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, concur
                 # Language-only plans prepare no vision encoder, so no image feature slots.
                 image_concurrency=0 if language_model_only else (min(4, concurrency) if recipe.max_images else 0)
                     if image_concurrency is None else image_concurrency, online_mxfp8=online_mxfp8,
+                online_mxfp8_scope=online_mxfp8_scope,
                 language_model_only=language_model_only, prefill_graph_capacities=prefill_graph_capacities,
                 vision_layout=vision_layout)
     available = plan.supply_bytes - plan.fixed_bytes
@@ -718,7 +737,7 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, selec
         stream_overlap: bool = True,
          cache_states: int | None = None, mixed_prefill: bool = False, prompt_logprobs: bool = False,
          expert_scale_compression: str | None = None, roce_ring: bool = False, roce_chain: bool = False,
-         image_concurrency: int | None = None, online_mxfp8: bool = False,
+         image_concurrency: int | None = None, online_mxfp8: bool = False, online_mxfp8_scope: str | None = None,
          language_model_only: bool = False, mla_compute_mode: str | None = None,
          prefill_reduction: str = "fp32-owner-packet", prefill_gather: str = "kernel",
          vision_layout: str = "replicated") -> Plan:
@@ -735,6 +754,10 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, selec
         raise UsageError("--speculative-method dflash2 requires separate prefill and verification graphs")
     if mixed_prefill and not recipe.mixed_prefill:
         raise UsageError(f"--mixed-prefill: {checkpoint.alias} does not capture mixed prefill/decode graphs")
+    if online_mxfp8_scope not in (None, "all") and not online_mxfp8:
+        raise UsageError("online MXFP8 scope requires --online-mxfp8")
+    if online_mxfp8_scope is not None and online_mxfp8_scope not in recipe.online_mxfp8_scopes:
+        raise UsageError(f"online MXFP8 scope: {checkpoint.alias} supports " + ", ".join(recipe.online_mxfp8_scopes))
     if online_mxfp8 and not recipe.online_mxfp8:
         raise UsageError(f"--online-mxfp8: {checkpoint.alias} names no projections to store as MXFP8")
     if language_model_only and not recipe.language_model_only:
@@ -801,7 +824,7 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *, selec
                    mixed_prefill=mixed_prefill, prompt_logprobs=prompt_logprobs,
                    expert_scale_compression=expert_scale_compression, roce_ring=roce_ring, roce_chain=roce_chain,
                    image_concurrency=None if image_concurrency is None else min(image_concurrency, concurrency),
-                   online_mxfp8=online_mxfp8, language_model_only=language_model_only,
+                   online_mxfp8=online_mxfp8, online_mxfp8_scope=online_mxfp8_scope, language_model_only=language_model_only,
                    mla_compute_mode=mla_compute_mode, prefill_reduction=prefill_reduction,
                    prefill_gather=prefill_gather, vision_layout=vision_layout)
 

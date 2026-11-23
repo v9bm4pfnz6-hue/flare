@@ -200,7 +200,8 @@ def _export_hosts(args):
                          roce_ring=args.roce_ring, roce_chain=args.roce_chain,
                          mixed_prefill=args.mixed_prefill, prompt_logprobs=args.prompt_logprobs,
                          expert_scale_compression=args.expert_scale_compression,
-                         online_mxfp8=args.online_mxfp8, language_model_only=args.language_model_only,
+                         online_mxfp8=args.online_mxfp8, online_mxfp8_scope=getattr(args, "online_mxfp8_scope", None),
+                         language_model_only=args.language_model_only,
                          mla_compute_mode=args.mla_compute_mode)
     collective_mode = collective_tuning_mode(configuration, model, args.collective_tuning)
     plan = replace(plan, compile_workers=compiler_workers(configuration, args.compile_workers), hub_cache=hub_cache,
@@ -287,7 +288,8 @@ def _prepare(args):
                       roce_ring=args.roce_ring, roce_chain=args.roce_chain,
                       mixed_prefill=args.mixed_prefill, prompt_logprobs=args.prompt_logprobs,
                       expert_scale_compression=args.expert_scale_compression,
-                      online_mxfp8=args.online_mxfp8, language_model_only=args.language_model_only,
+                      online_mxfp8=args.online_mxfp8, online_mxfp8_scope=getattr(args, "online_mxfp8_scope", None),
+                      language_model_only=args.language_model_only,
                       mla_compute_mode=args.mla_compute_mode)
         indices = planning.format_gpus(gpu.index for gpu in plan.gpus)
         # A caller's restriction changes which GPU each index names.
@@ -307,13 +309,14 @@ def _prepare(args):
                      f" · prompt logprobs {'on' if plan.prompt_logprobs else 'off'}"
                      f" · mixed prefill {'on' if plan.mixed_prefill else 'off'}"
                      f" · expert scales {plan.expert_scale_compression or 'native'}"
-                     f"{' · online MXFP8' if plan.online_mxfp8 else ''}"
+                     f"{(' · online MXFP8 ' + plan.online_mxfp8_scope) if plan.online_mxfp8 else ''}"
                      f"{' · language model only' if plan.language_model_only else ''}"
                      f" · compile workers {plan.compile_workers or 'auto'} per host{tuning}"
                      f" · autotune effort {plan.autotune_effort} · collective tuning {plan.collective_tuning}{ladder_name}"
                      f"{' · native dense activations' if plan.native_dense_activations else ''}"
                      f"{' · MoE decode A16 / prefill A4' if plan.force_moe_decode_a16 else ''}"
                      f"{' · DFlash2 proposals' if plan.speculation is not None and plan.speculation.method == 'dflash2' else ''}"
+                     f"{' · DSpark proposals' if plan.speculation is not None and plan.speculation.method == 'dspark' else ''}"
                      f"{' · joint tuning' if plan.joint_tuning else ''}"
                      f"{' · BF16 sharded hyperconnections' if plan.shard_hyperconnections else ''}")
     if args.config is None and not configuration.exists:
@@ -469,6 +472,7 @@ def debug_serve(args) -> int:
                          roce_ring=args.roce_ring, roce_chain=args.roce_chain,
                          cache_states=args.prefix_cache_states, mixed_prefill=args.mixed_prefill, prompt_logprobs=args.prompt_logprobs,
                          expert_scale_compression=args.expert_scale_compression, online_mxfp8=args.online_mxfp8,
+                         online_mxfp8_scope=getattr(args, "online_mxfp8_scope", None),
                          language_model_only=args.language_model_only, mla_compute_mode=args.mla_compute_mode,
                          prefill_reduction=prefill_reduction_mode(configuration, model, args.prefill_reduction),
                          prefill_gather=prefill_gather_mode(configuration, args.prefill_gather),

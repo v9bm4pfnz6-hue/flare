@@ -17,10 +17,20 @@ def test_pcp_preserves_dcp_geometry_and_accounts_for_replicas():
     candidate = planning.plan(RECIPE, checkpoint, cards, prefill_context_parallel_size=9, **settings)
     assert control.prefill_context_parallel_size == 1 and candidate.prefill_context_parallel_size == 9
     assert control.page_tokens == candidate.page_tokens == 384
-    assert candidate.weights_bytes - control.weights_bytes == 24 * (96*192*1536*33//32 + 96*256*512*2)
+    # Default K3.1 online_mxfp8_scope is kda-input, keeping PCP9 q_b in pure BF16.
+    assert candidate.weights_bytes - control.weights_bytes == 24 * (96*192*1536*2 + 96*256*512*2)
     assert candidate.graph_bytes - control.graph_bytes == 32 << 20
-    with pytest.raises(UsageError, match="TP9/DCP3"):
-        planning.plan(RECIPE, checkpoint, cards, **dict(settings, context_parallel_size=9),
+    # Scope "all" retains MXFP8 q_b replica accounting.
+    control_all = planning.plan(RECIPE, checkpoint, cards, online_mxfp8_scope="all", **settings)
+    candidate_all = planning.plan(RECIPE, checkpoint, cards, online_mxfp8_scope="all",
+                                  prefill_context_parallel_size=9, **settings)
+    assert candidate_all.weights_bytes - control_all.weights_bytes == 24 * (96*192*1536*33//32 + 96*256*512*2)
+    # DCP9 + PCP9 is now supported; DCP1 + PCP9 remains rejected.
+    dcp9_pcp9 = planning.plan(RECIPE, checkpoint, cards, **dict(settings, context_parallel_size=9),
+                              prefill_context_parallel_size=9)
+    assert dcp9_pcp9.page_tokens == 128 * 9 and dcp9_pcp9.prefill_context_parallel_size == 9
+    with pytest.raises(UsageError, match="DCP3 or DCP9"):
+        planning.plan(RECIPE, checkpoint, cards, **dict(settings, context_parallel_size=1),
                       prefill_context_parallel_size=9)
 
 

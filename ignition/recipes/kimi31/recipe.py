@@ -9,17 +9,27 @@ from types import MappingProxyType
 from ignition.recipes.declaration import Checkpoint, RankCosts, SamplingDefaults, SamplingRange, SpeculativeMethod
 from ignition.recipes.kimi3.config import LATENT_DSPARK_REPOSITORY, LATENT_DSPARK_REVISION
 from ignition.recipes.kimi3.recipe import RECIPE as KIMI3, prepare_variant
+from .dspark_config import WINDOW_LOCAL_PATH, WINDOW_REPOSITORY, WINDOW_REVISION
 
 
 def prepare(snapshot, plan, **kwargs):
     from . import bootstrap
 
     if plan.speculation is not None and plan.speculation.method == "dflash2":
+        if plan.speculation.markov_head_quantization is not None:
+            raise ValueError("DFlash2 has no Markov transition head")
         from .dflash_config import REPOSITORY, REVISION
         return prepare_variant(snapshot, plan, bootstrap=bootstrap, draft_repository=REPOSITORY,
             draft_revision=REVISION, draft_directory="dflash2", **kwargs)
-    if plan.speculation is not None and plan.speculation.draft_head_quantization is not None:
-        raise ValueError("Kimi draft head conversion requires --speculative-method dflash2")
+    if plan.speculation is not None and plan.speculation.method == "dspark":
+        return prepare_variant(snapshot, plan, bootstrap=bootstrap, draft_repository=WINDOW_REPOSITORY,
+            draft_revision=WINDOW_REVISION, draft_directory="dspark",
+            draft_local_path=WINDOW_LOCAL_PATH, **kwargs)
+    if plan.speculation is not None and plan.speculation.markov_head_quantization is not None:
+        raise ValueError("Kimi Markov head conversion requires --speculative-method dspark")
+    if plan.speculation is not None and (plan.speculation.draft_head_quantization is not None
+                                         or plan.speculation.draft_body_quantization is not None):
+        raise ValueError("Kimi draft conversion requires --speculative-method dspark or dflash2")
     return prepare_variant(snapshot, plan, bootstrap=bootstrap, draft_repository=LATENT_DSPARK_REPOSITORY,
                            draft_revision=LATENT_DSPARK_REVISION, **kwargs)
 
@@ -33,13 +43,23 @@ RECIPE = replace(KIMI3, name="kimi31", served_model_name="Kimi-K3.1-Pro", prepar
     checkpoints=(Checkpoint(alias="kimi-k3.1-pro", repository="moonshotai/Kimi-K3.1-Pro",
         revision="6d0a0202956796543364d666ab19c6ad1a494ee1", architecture="KimiK31ForConditionalGeneration",
         stored_bytes=1_561_217_377_280, device_bytes=1_496_756_986_630, draft_bytes=5_373_504_512),),
-    online_mxfp8=True, language_model_only=True, draft_head_quantizations=("mxfp8", "nvfp4"),
+    online_mxfp8=True, online_mxfp8_scope="kda-input", online_mxfp8_scopes=("all", "kda-input", "kda-all"),
+    language_model_only=True,
+    draft_head_quantizations=("mxfp8", "nvfp4"), draft_body_quantizations=("mxfp8",),
+    markov_head_quantizations=("fp8",),
     speculation=replace(KIMI3.speculation, method="mtp"),
-    speculative_methods=MappingProxyType({"dflash2": SpeculativeMethod(MappingProxyType({
-        8: RankCosts(state_row_bytes=65_761_536, page_bytes=2_174_976, graph_bytes=9 << 29, page_tokens=128*8),
-        9: RankCosts(state_row_bytes=60_709_632, page_bytes=2_174_976, graph_bytes=9 << 29, page_tokens=128*9),
-        16: RankCosts(state_row_bytes=35_450_112, page_bytes=2_174_976, graph_bytes=9 << 29, page_tokens=128*16),
-    }), draft_bytes=5_569_622_016)}),
+    speculative_methods=MappingProxyType({
+        "dflash2": SpeculativeMethod(MappingProxyType({
+            8: RankCosts(state_row_bytes=65_761_536, page_bytes=2_174_976, graph_bytes=9 << 29, page_tokens=128*8),
+            9: RankCosts(state_row_bytes=60_709_632, page_bytes=2_174_976, graph_bytes=9 << 29, page_tokens=128*9),
+            16: RankCosts(state_row_bytes=35_450_112, page_bytes=2_174_976, graph_bytes=9 << 29, page_tokens=128*16),
+        }), draft_bytes=5_569_622_016),
+        "dspark": SpeculativeMethod(MappingProxyType({
+            8: RankCosts(state_row_bytes=68_055_296, page_bytes=2_174_976, graph_bytes=9 << 29, page_tokens=128*8),
+            9: RankCosts(state_row_bytes=63_003_392, page_bytes=2_174_976, graph_bytes=9 << 29, page_tokens=128*9),
+            16: RankCosts(state_row_bytes=35_122_432, page_bytes=2_174_976, graph_bytes=9 << 29, page_tokens=128*16),
+        }), draft_bytes=7_625_920_512),
+    }),
     # Gather threads are tuned independently; the attention components declare LSE's 512-thread geometry.
     # The TP9 gather reaches peak at the kernel's 64-block ceiling: measured 28.87 ms against 31.96 ms
     # at the inherited eight-block limit for 4608 rows, and 6.41 ms against 7.06 ms at 1024 rows.
@@ -68,7 +88,8 @@ RECIPE = replace(KIMI3, name="kimi31", served_model_name="Kimi-K3.1-Pro", prepar
                                        "B12X_TRELLIS_SWITCH_SCOPE": "prefill_safe", "B12X_TRELLIS_LUT_CP_ASYNC": "2",
                                        "B12X_TRELLIS_PREFETCH_SIDES": "1", "B12X_TRELLIS_INKERNEL_ROUTE_PACK": "2",
                                        "B12X_TRELLIS_FLOW_FLAGS": "1", "B12X_TRELLIS_TILE_CONFIG": "128,128,64,256",
-                                       "B12X_W4A16_PREFILL_TABLE": "2", "B12X_W4A16_NONCOOP_PREFILL_SMS": "170"}),
+                                       "B12X_W4A16_PREFILL_TABLE": "2", "B12X_W4A16_NONCOOP_PREFILL_SMS": "170",
+                                       "B12X_EXL3_ROOFLINE": "1", "B12X_EXL3_PREFILL_MODE": "w2a16"}),
     ranks=MappingProxyType({8: RankCosts(state_row_bytes=63_181_056, page_bytes=2_543_616,
                                        graph_bytes=9 << 29, page_tokens=128 * 8),
                            9: RankCosts(state_row_bytes=58_129_152, page_bytes=2_543_616,

@@ -134,7 +134,8 @@ class DSparkConfig:
         return self.text["rope_parameters"]["rope_theta"]
 
     def validate_shard(self, shard: TensorParallelShard):
-        shard.padded_partition(self.heads)
+        if self.heads % self.kv_heads:
+            raise ValueError("DSpark GQA requires attention heads divisible by KV heads")
         shard.padded_partition(self.kv_heads)
         shard.padded_partition(self.text["intermediate_size"], alignment=32)
         shard.padded_partition(self.text["hidden_size"], alignment=8)
@@ -315,6 +316,10 @@ class ModelConfig:
     @property
     def vocabulary(self):
         return self.text["vocab_size"]
+
+    @property
+    def dsa(self):
+        return self.text.get("dsa_config")
 
     @property
     def layers(self):

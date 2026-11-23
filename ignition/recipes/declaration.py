@@ -117,17 +117,21 @@ class Speculation:
     draft_prefix_selection: str = "cpu"
     graph_budget: int | None = None
     draft_head_quantization: str | None = None
+    draft_body_quantization: str | None = None
     markov_head_quantization: str | None = None
     vocabulary_parallel_sampling: bool = False
     method: str | None = None
+    mtp_only: bool = False
     draft_temperature: float | None = None
     block_verification: bool = False
 
     def __post_init__(self):
+        if self.mtp_only and self.draft_tokens < 1:
+            raise ValueError("--mtp-only requires positive learned draft depth")
         if self.draft_temperature is not None and not 0 < self.draft_temperature < float("inf"):
             raise ValueError("draft temperature must be finite and positive")
-        if self.method not in (None, "mtp", "dflash2"):
-            raise ValueError("speculative method must be omitted, mtp or dflash2")
+        if self.method not in (None, "mtp", "dflash2", "dspark"):
+            raise ValueError("speculative method must be omitted, mtp, dflash2, or dspark")
         if self.block_verification and (self.vocabulary_parallel_sampling or self.draft_tokens < 1):
             raise ValueError("token-wise block verification requires positive draft depth without vocabulary sharding")
         if self.vocabulary_parallel_sampling and self.draft_tokens < 1:
@@ -140,6 +144,10 @@ class Speculation:
                 raise ValueError(f"{head} head quantization must be omitted or one of: {', '.join(choices)}")
             if value is not None and self.draft_tokens < 1:
                 raise ValueError("draft head quantization requires positive learned draft depth")
+        if self.draft_body_quantization not in (None, "mxfp8"):
+            raise ValueError("draft body quantization must be omitted or mxfp8")
+        if self.draft_body_quantization is not None and self.draft_tokens < 1:
+            raise ValueError("draft body quantization requires positive learned draft depth")
         if self.graph_budget is not None:
             if type(self.graph_budget) is not int or self.graph_budget < 1:
                 raise ValueError("speculative graph budget must be a positive integer")
@@ -243,6 +251,8 @@ class Recipe:
     stream_overlap: bool = False
     mixed_prefill: bool = False
     online_mxfp8: bool = False
+    online_mxfp8_scope: str = "all"
+    online_mxfp8_scopes: tuple[str, ...] = ("all",)
     language_model_only: bool = False
     b12x_environment: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     mla_compute_modes: tuple[str, ...] = ("auto",)
@@ -251,19 +261,22 @@ class Recipe:
     export_repository: str = ""
     # Preparation overrides for vocabulary and transition projections used only by proposals.
     draft_head_quantizations: tuple[str, ...] = ()
+    draft_body_quantizations: tuple[str, ...] = ()
     markov_head_quantizations: tuple[str, ...] = ()
 
     def mixed_shapes(self, concurrency, chunk, speculation):
-        from ignition.components.capacity import mixed_shapes
+        from ignition.components.capacity import mixed_shapes, serving_modes
 
         if not self.mixed_prefill:
             return ()
-        modes = (True, False) if speculation is not None else (False,)
+        modes = serving_modes(speculation is not None, speculation is not None and speculation.mtp_only)
         return tuple((enabled, b, w, p) for enabled in modes
             for b, w, p in mixed_shapes(concurrency, chunk, speculation.widths if enabled else (1,),
                                         speculation.token_capacity if enabled else None))
 
     def __post_init__(self):
+        if self.online_mxfp8_scope not in self.online_mxfp8_scopes:
+            raise ValueError("recipe online MXFP8 scope must belong to its supported conversion groups")
         if self.export_repository:
             import re
             if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*', self.export_repository) or '..' in self.export_repository:
@@ -274,7 +287,7 @@ class Recipe:
         if self.speculation is not None and set(self.plain_ranks) != set(self.ranks):
             raise ValueError("a recipe that speculates declares its costs without speculation for every rank count")
         for name, method in self.speculative_methods.items():
-            if name not in ("mtp", "dflash2") or set(method.ranks) != set(self.ranks):
+            if name not in ("mtp", "dflash2", "dspark") or set(method.ranks) != set(self.ranks):
                 raise ValueError("speculative methods require known names and every declared tensor-parallel size")
             if method.draft_bytes is not None and method.draft_bytes <= 0:
                 raise ValueError("speculative draft bytes must be positive")

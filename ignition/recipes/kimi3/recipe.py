@@ -22,7 +22,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
 
 def prepare_variant(snapshot, plan, *, bootstrap, draft_repository, draft_revision, compile_forwards,
                     kernel_cache, progress, retain_graphs=False, package_storage=None, ranks=None,
-                    draft_directory=None):
+                    draft_directory=None, draft_local_path=None):
     from ignition.preparation.rank_group import prepare_group
     from .config import DRAFT_DIRECTORY
 
@@ -36,11 +36,17 @@ def prepare_variant(snapshot, plan, *, bootstrap, draft_repository, draft_revisi
                         speculative_token_capacity=plan.speculative_token_capacity,
                         speculative_graph_budget=plan.speculation.graph_budget or 64,
                         draft_head_quantization=plan.speculation.draft_head_quantization,
+                        draft_body_quantization=plan.speculation.draft_body_quantization,
+                        markov_head_quantization=plan.speculation.markov_head_quantization,
+                        speculative_method=plan.speculation.method,
+                        mtp_only=plan.speculation.mtp_only,
                         draft_temperature=plan.speculation.draft_temperature or 1.,
                         block_verification=plan.speculation.block_verification)
         directory = draft_directory or DRAFT_DIRECTORY
         if (Path(snapshot) / directory).is_dir():
             drafting["draft_checkpoint"] = str(Path(snapshot) / directory)
+        elif draft_local_path is not None and Path(draft_local_path).is_dir():
+            drafting["draft_checkpoint"] = str(Path(draft_local_path))
         else:
             from huggingface_hub import snapshot_download
 
@@ -58,6 +64,7 @@ def prepare_variant(snapshot, plan, *, bootstrap, draft_repository, draft_revisi
         snapshot_budget_bytes=plan.snapshots * plan.costs.state_row_bytes,
         headroom_bytes=plan.headroom_bytes + plan.reserve_bytes, compile_decoder=compile_forwards,
         retain_graphs=retain_graphs, kernel_cache=kernel_cache, online_mxfp8=plan.online_mxfp8,
+        online_mxfp8_scope=getattr(plan, "online_mxfp8_scope", "all"),
         stream_overlap=plan.stream_overlap, context_parallel=plan.context_parallel,
         context_parallel_size=getattr(plan, "context_parallel_size", None),
         prefill_context_parallel_size=getattr(plan, "prefill_context_parallel_size", 1),
@@ -97,7 +104,7 @@ RECIPE = Recipe(
     verification_rows=0,
     # KDA, MLA except batched key/value, shared experts, latent MoE projections, and the DSpark
     # draft's context projection, attention outputs and MLPs may load as MXFP8.
-    online_mxfp8=True,
+    online_mxfp8=True, online_mxfp8_scopes=("all", "kda-input", "kda-all"),
     # Decode and verification run each MoE layer's shared experts beside its routing and routed experts.
     stream_overlap=True,
     # Text-only plans, as vLLM serves Kimi K3 with --language-model-only, leave the MoonViT encoder unloaded.

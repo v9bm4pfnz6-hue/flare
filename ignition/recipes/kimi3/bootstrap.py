@@ -18,7 +18,8 @@ from ignition.components.prompt_logprobs import (
     PreparedScoredPrefill, PromptScoring, prefill_graph_count, prefill_modes,
 )
 
-from ignition.components.capacity import batch_capacities, prefill_capacities, request_capacity, speculative_token_capacity
+from ignition.components.capacity import (batch_capacities, prefill_capacities, request_capacity,
+                                          serving_modes, speculative_token_capacity)
 from ignition.components.parallel import TensorParallelShard
 from ignition.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from ignition.components.paged_generation import PreparedGeneration
@@ -112,9 +113,12 @@ class PreparationConfig:
     compile_decoder: bool = True
     retain_graphs: bool = False
     kernel_cache: Path | None = None
-    # Red Hat DSpark checkpoint, either external or in the target's dspark directory.
+    # Learned draft checkpoint, either external or in the target's draft directory.
     draft_checkpoint: Path | None = None
     draft_head_quantization: str | None = None
+    draft_body_quantization: str | None = None
+    markov_head_quantization: str | None = None
+    speculative_method: str | None = None
     draft_temperature: float = 1.
     # Verification widths count the pending input and up to seven drafts.
     speculative_widths: tuple[int, ...] = tuple(range(1, 9))
@@ -122,8 +126,10 @@ class PreparationConfig:
     speculative_token_capacity: int | None = None
     speculative_graph_budget: int = 64
     block_verification: bool = False
-    # Store eligible attention, shared-expert, latent MoE, and DSpark projections as MXFP8.
+    mtp_only: bool = False
+    # Store eligible attention, shared-expert, latent MoE, and draft projections as MXFP8.
     online_mxfp8: bool = False
+    online_mxfp8_scope: str = "all"
     # MoonViT preparation layout: the deployed selection, or an explicit nine-rank FP32 reduction.
     vision_layout: str = "replicated"
     # Shared experts overlap routing and routed experts on an auxiliary stream.
@@ -162,6 +168,21 @@ class PreparationConfig:
             raise ValueError("Kimi draft head conversion must be mxfp8 or nvfp4")
         if self.draft_head_quantization is not None and not self.drafting:
             raise ValueError("Kimi draft head conversion requires draft weights")
+        if self.draft_body_quantization not in (None, "mxfp8"):
+            raise ValueError("Kimi draft body conversion must be omitted or mxfp8")
+        if self.draft_body_quantization is not None and not self.drafting:
+            raise ValueError("Kimi draft body conversion requires draft weights")
+        if self.markov_head_quantization not in (None, "fp8"):
+            raise ValueError("Kimi Markov head conversion must be omitted or fp8")
+        if self.markov_head_quantization is not None and not self.drafting:
+            raise ValueError("Kimi Markov head conversion requires draft weights")
+        if self.online_mxfp8_scope not in ("all", "kda-input", "kda-all"):
+            raise ValueError("online MXFP8 scope must be all, kda-input or kda-all")
+        if self.online_mxfp8_scope != "all" and not self.online_mxfp8:
+            raise ValueError("online MXFP8 scope requires online conversion")
+        if self.mtp_only and (not self.drafting
+                or max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
+            raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
         if not 0 < self.draft_temperature < float("inf"):
             raise ValueError("Kimi draft temperature must be finite and positive")
         if self.speculative_widths and max(self.speculative_widths) > 8:
@@ -197,9 +218,9 @@ class PreparationConfig:
         if type(self.prefill_context_parallel_size) is not int or self.prefill_context_parallel_size not in (1, 9):
             raise ValueError("Kimi DSA prefill group size must be 1 or 9")
         if self.prefill_context_parallel_size == 9 and (
-                len(self.devices) != 9 or self.dcp_world != 3 or self.prefill_chunk_size != 4608
+                len(self.devices) != 9 or self.dcp_world not in (3, 9) or self.prefill_chunk_size != 4608
                 or not self.stream_overlap or self.prefill_gather != "ring" or self.prefill_reduction not in ("bf16-direct", "fp32-side-pipeline", "fp32-side-ordered")):
-            raise ValueError("nine-way DSA prefill requires TP9/DCP3 and the dual-wave 4608-row ring graph")
+            raise ValueError("nine-way DSA prefill requires TP9/DCP3 or TP9/DCP9 and the dual-wave 4608-row ring graph")
         if self.prefill_reduction.startswith("fp32-side-") and self.compile_decoder:
             raise ValueError("side prefill uses per-rank native capture; pass --no-compile")
         request_capacity(self.max_active)
@@ -307,9 +328,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
     with package_storage.transient():
         peers = None if group is None or package_storage.peer_storage is None else (group, package_storage.peer_storage)
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, online_mxfp8=config.online_mxfp8,
+                                    online_mxfp8_scope=config.online_mxfp8_scope,
                                     draft_checkpoint=config.draft_checkpoint, peers=peers,
                                     vision=config.vision, vision_layout=config.vision_layout,
                                     draft_head_quantization=config.draft_head_quantization,
+                                    draft_body_quantization=config.draft_body_quantization,
+                                    markov_head_quantization=config.markov_head_quantization,
+                                    speculative_method=config.speculative_method,
                                     index_partitioning=(config.dcp_world > 1 and config.dcp_world == shard.world_size),
                                     weight_storage=package_storage.packed_weights(),
                                     pcp_storage=(package_storage.packed_weights() if config.prefill_context_parallel_size == 9 else None))
@@ -395,7 +420,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
                 result_layouts.append(SpeculativeAcceptance.broadcast_layout(slots, max(config.speculative_widths)))
                 if config.draft_tokens:
                     result_layouts.append(PreparedDraftDistribution.broadcast_layout(slots))
-                    if isinstance(weights.config.draft, DFlash2Config):
+                    if isinstance(weights.config.draft, DFlash2Config) or config.markov_head_quantization is not None:
                         result_layouts.append(PreparedDraftBlockBroadcast.broadcast_layout(slots, config.draft_tokens))
             result_collective = create_result_broadcast_runtime(group, device, layouts=tuple(result_layouts),
                                                                 ipc=package_storage.peer_storage)
@@ -413,7 +438,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
                 convolution_collective = create_head_exchange(group, device,
                     max_rows=slots*(config.draft_tokens+1), heads=shard.world_size,
                     head_dim=padded_width(4 * weights.config.hidden // 16, shard.world_size, 8), ipc=package_storage.peer_storage)
-            else:
+            elif config.markov_head_quantization is None:
                 markov_collective = create_all_gather_runtime(group, device, max_rows=slots,
                     columns=2 * local_vocabulary * shard.world_size, ipc=package_storage.peer_storage)
         # Prefill rows beyond a channel's capacity gather in chunks, as they reduce.
@@ -526,6 +551,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
             # A non-default vision layout changes prepared weights, scratch, and graphs; packages
             # prepared with one must not share a tuning namespace or host prefix tier with another.
             **({} if config.vision_layout == "replicated" else {"vision_layout": config.vision_layout}),
+            **({} if config.online_mxfp8_scope == "all" else {"online_mxfp8_scope": config.online_mxfp8_scope}),
             "contract": "kimi3.graph-inputs.v1"}, sort_keys=True).encode()).hexdigest()
         tuning_identity = identity
         if config.prefill_context_parallel_size == 9:
@@ -646,8 +672,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
             page_tokens=config.page_tokens, draft_temperature=config.draft_temperature,
             result_runtime=result_collective, **extra)
         speculation.block_verification = config.block_verification
-    modes = (True, False) if drafting else (False,)
-    count = (len(modes) * (prefill_graph_count(prefill_sizes, scoring) + 4 * len(batch_sizes)) + len(batch_sizes)
+    modes = serving_modes(drafting, config.mtp_only)
+    count = (len(modes) * (prefill_graph_count(prefill_sizes, scoring) + 4 * len(batch_sizes))
+             + (len(batch_sizes) if False in modes else 0)
              + len(config.speculative_round_shapes) + len(patches))
     with phase(progress, "Construct graph catalog", total=count) as stage:
         def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0):
@@ -853,7 +880,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
     components = ('embedding', 'norm', 'head', 'output_res_score', 'vision', 'draft')
     if weights.pcp_attention:
         components += ('pcp_attention',)
-    return PreparedModel(rebuild_weights=declare_weights(weights, components=components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
+    aliases = (("weights.draft.embedding", "weights.embedding"),) if (
+        drafting and getattr(weights.draft, "embedding", None) is weights.embedding) else ()
+    return PreparedModel(rebuild_weights=declare_weights(weights, components=components, aliases=aliases), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         close_resources=(*(() if scoring is None else (scoring,)),
                          *(() if prefill_collective is None else (prefill_collective,)),
@@ -870,7 +899,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, package_storag
                                            *(() if context is None or context.index_exchange is None else
                                              (context.index_exchange.staging,)),
                                            *(() if not patches else (vision_storage, vision_state.arena)),
-                                           decoder_buffers.scratch_tensors(), *draft_disposable]), *completion.zero_ranges()),
+                                           decoder_buffers.scratch_tensors(), decoder_buffers.dual_tc_flags, *draft_disposable]), *completion.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards, prefill_storage, context,
                    decode_storage, metadata, compiled, stream, graph_pool, session, coordinator, collective,
                    vocabulary_collective, embedding_collective, router_collective, route_collective, prefill_route_collective,

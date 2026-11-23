@@ -151,6 +151,9 @@ class PreparedParallelDraftRound:
         if (w > 1 and generate_proposals and getattr(o, "trim_draft_head", False)
                 and not self.vocabulary_parallel and o.logit_offset + draft_proposal_width - 1 <= block):
             draft_head_extra["head_row_slice"] = (o.logit_offset, o.logit_offset + draft_proposal_width - 1)
+        elif (w > 1 and generate_proposals and getattr(o, "trim_draft_gather", False)
+                and not self.vocabulary_parallel and b == 1 and tokens < w and o.logit_offset == 0):
+            draft_head_extra["gather_rows"] = tokens - 1
         self.draft = (
             None
             if w == 1 or not generate_proposals
@@ -239,14 +242,16 @@ class PreparedParallelDraftRound:
                 logits = logits[:, :self.target_token_capacity]
             target = PreparedSpeculativeDistributions(logits, *args, self.drafts,
                 workspace=self.sampling_scratch["target"])
+        embed = getattr(getattr(o.weights, "draft", None), "markov_embedding", None)
         head = getattr(getattr(o.weights, "draft", None), "markov_head", None)
         from .markov_sampling import RowScaledFP8MarkovWeight
 
-        # Full-vocabulary transition fusion improves one-row proposals. Wider
-        # rows retain the bounded sampler because transition-weight reuse wins.
-        fuse_markov = (b == 1 and w > 1 and self.generate_proposals
+        # Full-vocabulary transition fusion shares transition weight loads across b=1,2,4,8 rows.
+        fuse_markov = (b in (1, 2, 4, 8) and w > 1 and self.generate_proposals
             and getattr(o, "block_proposal_broadcast", False) and o.markov_runtime is None
             and self.selector is None and self.markov is not None
+            and ((isinstance(embed, torch.Tensor) and embed.dtype == torch.bfloat16 and embed.is_contiguous())
+                 or isinstance(embed, RowScaledFP8MarkovWeight))
             and ((isinstance(head, torch.Tensor) and head.dtype == torch.bfloat16 and head.is_contiguous())
                  or isinstance(head, RowScaledFP8MarkovWeight)))
         if fuse_markov and getattr(o, "draft_temperature", 1.) != 1.:
@@ -287,12 +292,13 @@ class PreparedParallelDraftRound:
         if fuse_markov:
             from .markov_sampling import PreparedMarkovProposals, PreparedDraftTokenBroadcast
 
-            block = self.draft_inputs.shape[1]
-            base = self.draft.scratch.logits.view(b, block, -1)[:, o.logit_offset:o.logit_offset + w - 1]
-            self.full_proposal = PreparedMarkovProposals(base, o.weights.draft.markov_embedding, head,
+            draft_logits = getattr(self.draft, "head_logits", self.draft.scratch.logits)
+            base = draft_logits.view(b, -1, draft_logits.shape[-1])[:, o.logit_offset:o.logit_offset + w - 1]
+            self.full_proposal = PreparedMarkovProposals(base, embed, head,
                 self.markov_token, self.drafts, self.probabilities, self.valid, o.requests,
                 o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows,
-                self.seed, self.base_offset, workspace=self.buffers)
+                self.seed, self.base_offset, workspace=self.buffers,
+                proposal_capacity=min(w - 1, self.target_token_capacity - 1))
             self.full_proposal.prepare()
             runtime = getattr(o, "result_runtime", None)
             if runtime is None:

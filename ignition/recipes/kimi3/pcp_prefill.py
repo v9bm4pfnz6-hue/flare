@@ -180,7 +180,7 @@ class PreparedPcpAttention:
             raise ValueError("Kimi PCP9 requires a dual-wave DSA graph within channel capacity and strided query ownership")
         self.half = self.rows // 2
         self.exact_rows = (self.rows * self.world == self.total_tokens)
-        self.owner = context.tp_shards.owner
+        self.owner = (context.tp_shards or context.shards).owner
         self.norm, self.positions = mla.query_norm, mla.metadata.positions
         self.selected = sparse.owned_selected
         self.physical, self.counts = sparse.all_physical[:self.rows], sparse.all_counts[:self.rows]

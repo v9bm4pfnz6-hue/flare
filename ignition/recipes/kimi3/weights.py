@@ -5,6 +5,8 @@
 """Kimi K3 direct transfers with sharded attention, latent projections, and experts."""
 
 from dataclasses import dataclass, replace
+import json
+from pathlib import Path
 import sys
 
 import torch
@@ -37,17 +39,19 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None, online_mxfp8=False,
-             peers=None, vision=True, vision_layout="replicated", draft_head_quantization=None,
-             index_partitioning=False, weight_storage=None, pcp_storage=None):
+             online_mxfp8_scope="all", peers=None, vision=True, vision_layout="replicated",
+             draft_head_quantization=None, draft_body_quantization=None, markov_head_quantization=None,
+             speculative_method=None, index_partitioning=False, weight_storage=None, pcp_storage=None):
         """``peers``, a host's Gloo group and peer storage, reads column-sharded projections once per host.
 
-        ``draft_checkpoint`` loads the declared sliding-window or full-context MLA DSpark model.
+        ``draft_checkpoint`` loads the declared sliding-window or full-context MLA DSpark or DFlash2 model.
         Without ``vision``, the vision encoder stays on disk.
         """
         before = torch.cuda.memory_allocated(device)
         pack = (lambda value: value) if weight_storage is None else weight_storage.tree
         with KimiWeightLoader(manifest, device, shard=shard, progress=progress, online_mxfp8=online_mxfp8,
-                              peers=peers, index_partitioning=index_partitioning) as loader:
+                              online_mxfp8_scope=online_mxfp8_scope, peers=peers,
+                              index_partitioning=index_partitioning) as loader:
             config = replace(loader.config, draft=None)
             embedding = pack(loader.linear(f"{PREFIX}.embed_tokens",
                                            columns=shard.padded_partition(config.hidden, alignment=64)))
@@ -59,6 +63,7 @@ class ModelWeights:
                                       rows=shard.padded_partition(config.vocabulary, alignment=64)))
             layers = []
             pcp_attention = {} if pcp_storage is not None else None
+            pcp_mxfp8 = online_mxfp8 and online_mxfp8_scope == "all"
             for index in range(len(config.layers)):
                 layer = loader.load_layer(index)
                 if pcp_storage is not None and config.layers[index] == "dsa":
@@ -66,7 +71,7 @@ class ModelWeights:
                     query = loader.linear(prefix + ".q_b_proj")
                     kv = loader.linear(prefix + ".kv_b_proj").view(96, 256, 512)
                     pcp_attention[index] = pcp_storage.tree({
-                        "q_b": quantize_bf16_linear_as_mxfp8(query, retain_scale_rows=False) if online_mxfp8 else query,
+                        "q_b": quantize_bf16_linear_as_mxfp8(query, retain_scale_rows=False) if pcp_mxfp8 else query,
                         "key": kv[:, :128].contiguous(), "value": kv[:, 128:].transpose(1, 2).contiguous(),
                     })
                     del query, kv
@@ -81,31 +86,61 @@ class ModelWeights:
             # packed MXFP8 projections and an unpartitioned attention schedule;
             # a rank count that does not divide MoonViT's extents keeps the replicated encoder.
             # A reduction layout slices the same BF16 checkpoint matrices at nine ranks.
-            layout = select_vision_layout(shard, online_mxfp8, vision_layout)
+            vision_mxfp8 = online_mxfp8 and online_mxfp8_scope in ("all", "kda-all")
+            layout = select_vision_layout(shard, vision_mxfp8, vision_layout)
             vision_shard = None if layout == "replicated" else shard
             vision = pack(VisionWeights.load(manifest, device, progress=progress, shard=vision_shard,
                                         online_mxfp8=layout == "mxfp8-sharded", layout=layout))
         else:
             vision = None
+        if draft_body_quantization not in (None, "mxfp8"):
+            raise ValueError("Kimi draft body conversion must be omitted or mxfp8")
+        if markov_head_quantization not in (None, "fp8"):
+            raise ValueError("Kimi Markov head conversion must be omitted or fp8")
+        if draft_checkpoint is None and draft_body_quantization is not None:
+            raise ValueError("Kimi draft body conversion requires draft weights")
+        if draft_checkpoint is None and markov_head_quantization is not None:
+            raise ValueError("Kimi Markov head conversion requires draft weights")
         draft = None
         if draft_checkpoint is not None:
-            from .dspark_weights import DraftWeights
+            raw_draft = json.loads((Path(draft_checkpoint) / "config.json").read_text())
+            draft_online_mxfp8 = online_mxfp8 and online_mxfp8_scope == "all"
+            if speculative_method == "dspark" or (
+                    config.dsa is not None and raw_draft.get("architectures") == ["DSparkDraftModel"]):
+                from ignition.recipes.kimi31.dspark_config import window_draft
+                from .dspark_weights import DraftWeights
 
-            config = replace(config, draft=DSparkConfig.load(draft_checkpoint, config))
-            from ignition.recipes.kimi31.dflash_config import DFlash2Config
-
-            extra = {}
-            if isinstance(config.draft, DFlash2Config):
+                draft_spec = window_draft(raw_draft, config.text)
+                draft_online_mxfp8 = draft_online_mxfp8 or draft_body_quantization == "mxfp8"
+                extra = dict(target_embedding=embedding, draft_head_quantization=draft_head_quantization,
+                             markov_head_quantization=markov_head_quantization)
+            elif raw_draft.get("architectures") == ["DFlash2DraftModel"]:
+                if markov_head_quantization is not None:
+                    raise ValueError("DFlash2 has no Markov transition head")
                 from ignition.recipes.kimi31.dflash_weights import DraftWeights
-                extra["draft_head_quantization"] = draft_head_quantization
+
+                draft_spec = DSparkConfig.load(draft_checkpoint, config)
+                draft_online_mxfp8 = draft_online_mxfp8 or draft_body_quantization == "mxfp8"
+                extra = dict(draft_head_quantization=draft_head_quantization)
+            elif draft_body_quantization is not None:
+                raise ValueError("Kimi draft body conversion requires DSpark or DFlash2 draft weights")
             elif draft_head_quantization is not None:
-                raise ValueError("Kimi draft head conversion requires the MLA DFlash2 draft")
-            elif isinstance(config.draft, LatentDSparkConfig):
+                raise ValueError("Kimi draft head conversion requires DSpark or DFlash2 draft weights")
+            elif raw_draft.get("model_type") == "k3_dspark":
+                if markov_head_quantization is not None:
+                    raise ValueError("Kimi Markov head conversion requires sliding-window DSpark")
                 from .latent_dspark import DraftWeights
 
-                extra["target_embedding"] = embedding
+                draft_spec = DSparkConfig.load(draft_checkpoint, config)
+                extra = dict(target_embedding=embedding)
+            else:
+                from .dspark_weights import DraftWeights
+
+                draft_spec = DSparkConfig.load(draft_checkpoint, config)
+                extra = dict(markov_head_quantization=markov_head_quantization)
+            config = replace(config, draft=draft_spec)
             draft = pack(DraftWeights.load(draft_checkpoint, config, device, shard, target_head=head, progress=progress,
-                                      online_mxfp8=online_mxfp8, **extra))
+                                      online_mxfp8=draft_online_mxfp8, **extra))
         if weight_storage is not None:
             weight_storage.freeze()
         if pcp_storage is not None:
@@ -115,14 +150,16 @@ class ModelWeights:
 
 
 class KimiWeightLoader(DirectWeightLoader):
-    def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, online_mxfp8=False, peers=None,
-                 index_partitioning=False):
+    def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, online_mxfp8=False,
+                 online_mxfp8_scope="all", peers=None, index_partitioning=False):
+        if online_mxfp8_scope not in ("all", "kda-input", "kda-all"):
+            raise ValueError("online MXFP8 scope must be all, kda-input or kda-all")
         super().__init__(manifest, device, prefixes=prefixes, progress=progress)
         self.peers, self.shared_columns = peers, None
         self.config, self.shard = ModelConfig.load(manifest.snapshot), shard
-        # Online conversion stores attention, shared-expert, and latent projections as E4M3 values
-        # with E8M0 block-32 scales; their activations stay BF16.
+        # Scope selects stored E4M3 weights with E8M0 block-32 scales; activations stay BF16.
         self.online_mxfp8 = online_mxfp8
+        self.online_mxfp8_scope = online_mxfp8_scope
         index_heads = self.config.text.get("dsa_config", {}).get("index_num_heads", 32)
         # Output-partitioned DSA also partitions prefill rows into complete strided owner sets.
         # Non-divisible topologies keep the release's replicated BF16 index projection instead.
@@ -156,8 +193,11 @@ class KimiWeightLoader(DirectWeightLoader):
         if self.shared_columns is None:
             group, peer_storage = self.peers
             c = self.config.text
-            capacity = -(-c["num_experts"] // self.shard.world_size) * fp4_down_staging_bytes(
-                c["routed_expert_hidden_size"], c["moe_intermediate_size"], 32)
+            if c.get("quantization_config", {}).get("quant_method") == "exl3":
+                capacity = 32 << 20
+            else:
+                capacity = -(-c["num_experts"] // self.shard.world_size) * fp4_down_staging_bytes(
+                    c["routed_expert_hidden_size"], c["moe_intermediate_size"], 32)
             self.shared_columns = SharedColumnReads(group, peer_storage, self.device, capacity)
         return self.shared_columns
 
@@ -263,7 +303,13 @@ class KimiWeightLoader(DirectWeightLoader):
             attention["latent_gate"] = torch.cat((*latent, gate.new_zeros((-width % 8, gate.shape[1])), gate, *suffix))
         attention["output"] = self.linear(a + ".o_proj", columns=head_rows)
         if self.online_mxfp8:
-            for key in ("input", "forget", "latent_gate", "q_b", "output"):
+            if self.online_mxfp8_scope == "all":
+                keys = ("input", "forget", "latent_gate", "q_b", "output")
+            elif self.online_mxfp8_scope == "kda-all":
+                keys = ("input", "output") if self.config.layers[index] == "kda" else ()
+            else:
+                keys = ("input",) if self.config.layers[index] == "kda" else ()
+            for key in keys:
                 if key in attention:
                     attention[key] = quantize_bf16_linear_as_mxfp8(attention[key], retain_scale_rows=False)
         return attention
@@ -281,20 +327,25 @@ class KimiWeightLoader(DirectWeightLoader):
             result["mlp"] = self.mlp(prefix + ".mlp", c["intermediate_size"])
             return result
         m = prefix + ".block_sparse_moe"
+        convert_moe = self.online_mxfp8 and self.online_mxfp8_scope == "all"
         result["shared"] = self.mlp(m + ".shared_experts", c["num_shared_experts"] * c["moe_intermediate_size"],
-                                    online_mxfp8=self.online_mxfp8)
+                                    online_mxfp8=convert_moe)
         result["router"] = self.linear(m + ".gate", rows=shard.padded_partition(c["num_experts"], alignment=8))
         result["correction"] = self.load_tensor(m + ".gate.e_score_correction_bias")
-        result["latent_down"] = self.linear(m + ".routed_expert_down_proj",
-                                            columns=shard.padded_partition(c["hidden_size"], alignment=64))
+        # TP9 always uses row-sharded latent_down_rows (decode route_runtime and prefill_route_runtime),
+        # so omitting the duplicate column-sharded latent_down saves ~258 MiB/GPU of BF16 weight storage.
+        if shard.world_size != 9:
+            result["latent_down"] = self.linear(m + ".routed_expert_down_proj",
+                                                columns=shard.padded_partition(c["hidden_size"], alignment=64))
         # Decode rows project their own latent rows and gather them with the router shards.
         result["latent_down_rows"] = self.linear(m + ".routed_expert_down_proj",
                                                  rows=shard.padded_partition(c["routed_expert_hidden_size"], alignment=32))
         result["latent_up"] = self.linear(m + ".routed_expert_up_proj",
                                           columns=shard.padded_partition(c["routed_expert_hidden_size"], alignment=32))
-        if self.online_mxfp8:
+        if convert_moe:
             for key in ("latent_down", "latent_down_rows", "latent_up"):
-                result[key] = quantize_bf16_linear_as_mxfp8(result[key], retain_scale_rows=False)
+                if key in result:
+                    result[key] = quantize_bf16_linear_as_mxfp8(result[key], retain_scale_rows=False)
         # Each rank applies the latent norm's weights to the columns its up-projection shard reads.
         result["latent_norm"] = self.tensor_rows(m + ".routed_expert_norm.weight",
             rows=shard.padded_partition(c["routed_expert_hidden_size"], alignment=32))

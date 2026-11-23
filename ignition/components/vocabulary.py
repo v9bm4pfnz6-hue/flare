@@ -28,8 +28,8 @@ class PreparedVocabularyProjection:
     def __init__(self, source, weight, local_output, output, *, runtime, session,
                  coordinator, name, activation_mode="a16", buffers=None, row_indices=None, workspace=None, gather=True):
         rows = source.shape[0]
-        if row_indices is None and output.shape[0] != rows:
-            raise ValueError("vocabulary output rows must match projected rows without row indices")
+        if row_indices is None and (not 0 < output.shape[0] <= rows or (not gather and output.shape[0] != rows)):
+            raise ValueError("vocabulary output must cover the projected rows or a gathered prefix")
         if row_indices is not None and (row_indices.dtype != torch.int64
                 or row_indices.device != source.device or row_indices.shape != (output.shape[0],)
                 or output.shape[0] < rows):
@@ -57,10 +57,11 @@ class PreparedVocabularyProjection:
         columns = local_output.shape[1] * world
         if columns < output.shape[1]:
             raise ValueError("vocabulary shards must cover every output token")
-        self.gathered = output[:rows] if columns == output.shape[1] else (
-            torch.empty((rows, columns), dtype=output.dtype, device=output.device) if buffers is None
-            else buffers.zeros((rows, columns), output.dtype))
-        self.gather = PreparedAllGather(local_output, self.gathered, runtime=runtime,
+        self.gather_rows = min(rows, output.shape[0])
+        self.gathered = output[:self.gather_rows] if columns == output.shape[1] else (
+            torch.empty((self.gather_rows, columns), dtype=output.dtype, device=output.device) if buffers is None
+            else buffers.zeros((self.gather_rows, columns), output.dtype))
+        self.gather = PreparedAllGather(local_output[:self.gather_rows], self.gathered, runtime=runtime,
             session=session, coordinator=coordinator, name=f"{name}.gather")
         self.output = output
         self.padded = columns != output.shape[1]
@@ -71,7 +72,7 @@ class PreparedVocabularyProjection:
             if self.row_indices is not None:
                 self.output.copy_(projected[self.row_indices])
             return self.output
-        gathered = self.gather(self.projection(source))
+        gathered = self.gather(self.projection(source)[:self.gather_rows])
         if self.row_indices is not None:
             # Indexed reads materialize before the overlapping destination write.
             self.output.copy_(gathered[self.row_indices, :self.output.shape[1]])

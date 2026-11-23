@@ -165,11 +165,14 @@ def _preparation_arguments(running, *, model_default="defaults.model"):
     speculative = running.add_argument_group("speculative decoding",
         "MTP flags configure speculative decoding, including DSpark and DFlash.\n"
         "Recipe defaults and limits: ignition export MODEL --help.")
-    speculative.add_argument("--speculative-method", choices=("mtp", "dflash2"),
+    speculative.add_argument("--speculative-method", choices=("mtp", "dflash2", "dspark"),
                           help="learned proposal method; supported choices and the default depend on MODEL")
     speculative.add_argument("--no-mtp", action="store_true",
                           help="disable multi-token speculation: load no draft model and decode one token"
                                " per step; cannot accompany other speculation flags")
+    speculative.add_argument("--mtp-only", action="store_true",
+                          help="omit MTP-disabled execution graphs; package requires speculation at runtime."
+                               " Requires positive draft depth and cannot accompany --no-mtp")
     speculative.add_argument("--mtp-draft-tokens", type=int, metavar="N",
                           help="most draft tokens verified per round; limits and defaults depend on MODEL."
                                " 0 selects width-one rounds while retaining draft state; --no-mtp excludes it")
@@ -214,6 +217,9 @@ def _preparation_arguments(running, *, model_default="defaults.model"):
     advanced.add_argument("--native-dense-activations", action="store_true",
                           help="use quantized activations instead of auto precision for dense projections:"
                                " A8 for FP8 weights and A4 for FP4 weights; explicit recipe precision is retained")
+    advanced.add_argument("--draft-body-quantization", choices=("mxfp8",),
+                          help="prepare eligible draft-body projections as MXFP8 independently of"
+                               " target and proposal-head precision (Kimi K3.1; default: checkpoint precision)")
     advanced.add_argument("--draft-head-quantization", choices=("nvfp4", "mxfp8"),
                           help="prepare a separate quantized vocabulary head for learned draft proposals;"
                                " target verification retains its precision (NVFP4: DeepSeek V4/V4.1;"
@@ -276,11 +282,13 @@ def _preparation_arguments(running, *, model_default="defaults.model"):
                           help="development: capture graphs without compiling forwards")
     advanced.add_argument("--online-mxfp8", action="store_true",
                           help="store the recipe's eligible BF16 projections as MXFP8 while loading"
-                               " (Kimi K3/K3.1 KDA, MLA/DSA except batched key/value and index query, shared"
-                               " experts, MoE latent projections, eligible draft context, attention and MLPs,"
-                               " and vision attention, MLP and merger projections;"
-                               " Qwen3.8 dense target attention/MLPs and DFlash2 context, attention and MLPs; Flash Next DFlash2 projections;"
-                               " default: checkpoint precision)")
+                               " (Kimi K3.1 target KDA inputs by default; Kimi K3 KDA, MLA except batched key/value,"
+                               " shared experts, MoE latent projections, and DSpark draft context, outputs and MLPs;"
+                               " Qwen3.8 dense target attention/MLPs and DFlash2 context, attention and MLPs;"
+                               " Flash Next DFlash2 projections; default: checkpoint precision)")
+    advanced.add_argument("--online-mxfp8-scope", metavar="SCOPE",
+                          help="select the recipe's online MXFP8 conversion group; Kimi K3.1 supports all,"
+                               " kda-all, or kda-input (default: recipe scope)")
     advanced.add_argument("--language-model-only", action="store_true",
                           help="prepare no vision encoder and reject images; its weights and scratch become KV"
                                " pages (recipes with a separable encoder; default: the recipe's image support)")

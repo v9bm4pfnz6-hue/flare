@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Kimi K3 DSpark: accepted-state context, sliding-window Qwen3 proposals and the Markov transition.
+"""Kimi K3/K3.1 DSpark: accepted-state context, sliding-window Qwen3 proposals and the Markov transition.
 
 Accepted target positions project their auxiliary AttnRes states once into every draft layer's key
 and value window. A proposal block holds the pending token followed by mask tokens; the five causal
@@ -14,6 +14,9 @@ from dataclasses import dataclass
 from functools import partial
 
 import torch
+import triton
+import triton.language as tl
+from triton.language.extra.cuda import libdevice
 from transformers.models.qwen3.modeling_qwen3 import Qwen3DecoderLayer, Qwen3RMSNorm
 
 from ignition.components.collectives import PreparedAllGather, PreparedAllReduce, PreparedChunkedAllGather
@@ -33,6 +36,28 @@ def canonical_norm(weight, eps):
         module = Qwen3RMSNorm(weight.numel(), eps=eps)
     module.weight = torch.nn.Parameter(weight, requires_grad=False)
     return module.eval()
+
+
+class _FastRMSNorm(torch.nn.Module):
+    """Single-launch RMSNorm matching Qwen3RMSNorm's exact BF16 rounding points."""
+
+    def __init__(self, weight, eps):
+        super().__init__()
+        self.weight = torch.nn.Parameter(weight, requires_grad=False)
+        self.eps = float(eps)
+        self.fallback = canonical_norm(weight, eps)
+
+    def forward(self, hidden_states):
+        if (
+            hidden_states.ndim == 2
+            and hidden_states.is_contiguous()
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[1] == self.weight.numel()
+            and hidden_states.shape[1] <= 8192
+        ):
+            out = torch.empty_like(hidden_states)
+            return rms_norm_columns(hidden_states, self.weight, out, self.eps)
+        return self.fallback(hidden_states)
 
 
 def inverse_frequencies(config, device):
@@ -74,13 +99,257 @@ def projection(source, weight, output, *, session, name, workspace):
 
 
 def local_heads(config, shard):
+    """GQA-aligned local (q_heads, kv_heads), preserving heads // kv_heads across padded TP sizes."""
     d = config.draft
-    return padded_width(d.heads, shard.world_size), padded_width(d.kv_heads, shard.world_size)
+    kv_heads = padded_width(d.kv_heads, shard.world_size)
+    return kv_heads * (d.heads // d.kv_heads), kv_heads
 
 
-# b12x decodes 128-wide heads; the draft's 64-wide heads attend zero-padded, with queries scaled so the kernel's
-# 1/sqrt(128) softmax scale applies the canonical 1/sqrt(64).
-PADDED_HEAD = 128
+# b12x paged_decode supports native 64-wide heads directly (with split-KV), avoiding
+# zero-padding to 128, halving KV staging traffic, and eliminating query rescaling & unpadding.
+PADDED_HEAD = 64
+
+
+@triton.jit
+def _bf16_rot_pair(fa, fc, fb, fs):
+    # Canonical eager BF16 rotation: round each product to BF16 before adding (no FMA contraction).
+    return tl.inline_asm_elementwise(
+        asm="""{
+          .reg .b16 p1, p2;
+          .reg .f32 m1, m2, total;
+          mul.rn.f32 m1, $1, $2;
+          cvt.rn.bf16.f32 p1, m1;
+          cvt.f32.bf16 m1, p1;
+          mul.rn.f32 m2, $3, $4;
+          cvt.rn.bf16.f32 p2, m2;
+          cvt.f32.bf16 m2, p2;
+          add.rn.f32 total, m1, m2;
+          cvt.rn.bf16.f32 $0, total;
+        }""",
+        constraints="=h,f,f,f,f",
+        args=[fa, fc, fb, fs],
+        dtype=tl.uint16,
+        is_pure=True,
+        pack=1,
+    ).to(tl.bfloat16, bitcast=True)
+
+
+@triton.jit
+def _draft_qkv_prep(
+    QKV,
+    QNorm,
+    KNorm,
+    Pos,
+    Inv,
+    QueryOut,
+    KeyOut,
+    qkv_stride,
+    q_out_stride,
+    k_out_stride,
+    eps,
+    query_scale,
+    Q_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PADDED_HEAD_DIM: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1)
+    half: tl.constexpr = HEAD_DIM // 2
+    j = tl.arange(0, half)
+    pos = tl.maximum(tl.load(Pos + row), 0).to(tl.float32)
+    inv = tl.load(Inv + j).to(tl.float32)
+    angles = pos * inv
+    cos_bf = libdevice.cos(angles).to(tl.bfloat16)
+    sin_bf = libdevice.sin(angles).to(tl.bfloat16)
+    c = cos_bf.to(tl.float32)
+    s = sin_bf.to(tl.float32)
+    if h < Q_HEADS:
+        src = QKV + row * qkv_stride + h.to(tl.int64) * HEAD_DIM
+        x_l = tl.load(src + j).to(tl.float32)
+        x_r = tl.load(src + half + j).to(tl.float32)
+        var = (tl.sum(x_l * x_l) + tl.sum(x_r * x_r)) * (1.0 / HEAD_DIM)
+        rstd = libdevice.rsqrt(var + eps)
+        w_l = tl.load(QNorm + j).to(tl.float32)
+        w_r = tl.load(QNorm + half + j).to(tl.float32)
+        n_l = (w_l * (x_l * rstd).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+        n_r = (w_r * (x_r * rstd).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+        rot_l = _bf16_rot_pair(n_l.to(tl.float32), c, -n_r.to(tl.float32), s)
+        rot_r = _bf16_rot_pair(n_r.to(tl.float32), c, n_l.to(tl.float32), s)
+        dst = QueryOut + row * q_out_stride + h.to(tl.int64) * PADDED_HEAD_DIM
+        if PADDED_HEAD_DIM == HEAD_DIM:
+            tl.store(dst + j, rot_l)
+            tl.store(dst + half + j, rot_r)
+        else:
+            out_l = (rot_l.to(tl.float32) * query_scale).to(tl.bfloat16)
+            out_r = (rot_r.to(tl.float32) * query_scale).to(tl.bfloat16)
+            zeros = tl.zeros((half,), dtype=tl.bfloat16)
+            tl.store(dst + j, out_l)
+            tl.store(dst + half + j, out_r)
+            tl.store(dst + HEAD_DIM + j, zeros)
+            tl.store(dst + HEAD_DIM + half + j, zeros)
+    else:
+        kh = (h - Q_HEADS).to(tl.int64)
+        src = QKV + row * qkv_stride + (Q_HEADS + kh) * HEAD_DIM
+        x_l = tl.load(src + j).to(tl.float32)
+        x_r = tl.load(src + half + j).to(tl.float32)
+        var = (tl.sum(x_l * x_l) + tl.sum(x_r * x_r)) * (1.0 / HEAD_DIM)
+        rstd = libdevice.rsqrt(var + eps)
+        w_l = tl.load(KNorm + j).to(tl.float32)
+        w_r = tl.load(KNorm + half + j).to(tl.float32)
+        n_l = (w_l * (x_l * rstd).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+        n_r = (w_r * (x_r * rstd).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+        rot_l = _bf16_rot_pair(n_l.to(tl.float32), c, -n_r.to(tl.float32), s)
+        rot_r = _bf16_rot_pair(n_r.to(tl.float32), c, n_l.to(tl.float32), s)
+        dst = KeyOut + row * k_out_stride + kh * HEAD_DIM
+        tl.store(dst + j, rot_l)
+        tl.store(dst + half + j, rot_r)
+
+
+@triton.jit
+def _draft_stage_kv_windows(
+    KeyHist,
+    ValHist,
+    CurKey,
+    QKV,
+    Starts,
+    Lengths,
+    StateRows,
+    QStartLoc,
+    StagedK,
+    StagedV,
+    LengthsOut,
+    kh_row_stride,
+    kh_pos_stride,
+    kh_head_stride,
+    vh_row_stride,
+    vh_pos_stride,
+    vh_head_stride,
+    cur_k_stride,
+    qkv_stride,
+    qkv_v_offset,
+    TOKENS: tl.constexpr,
+    WINDOW: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PADDED_HEAD_DIM: tl.constexpr,
+    POS_BLOCK: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    pblock = tl.program_id(1).to(tl.int64)
+    start = tl.load(Starts + r).to(tl.int64)
+    length = tl.load(Lengths + r).to(tl.int64)
+    prefix = tl.minimum(start, WINDOW)
+    if pblock == 0:
+        tl.store(LengthsOut + r, (prefix + length).to(tl.int32))
+    state_row = tl.load(StateRows + r).to(tl.int64)
+    q_start = tl.load(QStartLoc + r).to(tl.int64)
+    d = tl.arange(0, HEAD_DIM)
+    zero = tl.zeros((HEAD_DIM,), dtype=tl.bfloat16)
+    base_off = pblock * POS_BLOCK
+    for i in tl.static_range(POS_BLOCK):
+        off = base_off + i
+        if off < CAPACITY:
+            valid = (length > 0) & (off < prefix + length)
+            from_hist = off < prefix
+            raw_pos = start - prefix + off
+            hist_pos = ((raw_pos % WINDOW) + WINDOW) % WINDOW
+            cur_idx = tl.minimum(tl.maximum(q_start + off - prefix, 0), TOKENS - 1)
+            for kh in tl.static_range(KV_HEADS):
+                dst_base = (r * CAPACITY + off) * (KV_HEADS * PADDED_HEAD_DIM) + kh * PADDED_HEAD_DIM
+                if valid:
+                    if from_hist:
+                        k_val = tl.load(KeyHist + state_row * kh_row_stride + hist_pos * kh_pos_stride + kh * kh_head_stride + d)
+                        v_val = tl.load(ValHist + state_row * vh_row_stride + hist_pos * vh_pos_stride + kh * vh_head_stride + d)
+                    else:
+                        k_val = tl.load(CurKey + cur_idx * cur_k_stride + kh * HEAD_DIM + d)
+                        v_val = tl.load(QKV + cur_idx * qkv_stride + qkv_v_offset + kh * HEAD_DIM + d)
+                    tl.store(StagedK + dst_base + d, k_val)
+                    tl.store(StagedV + dst_base + d, v_val)
+                else:
+                    tl.store(StagedK + dst_base + d, zero)
+                    tl.store(StagedV + dst_base + d, zero)
+                if PADDED_HEAD_DIM > HEAD_DIM:
+                    tl.store(StagedK + dst_base + HEAD_DIM + d, zero)
+                    tl.store(StagedV + dst_base + HEAD_DIM + d, zero)
+
+
+@triton.jit
+def _draft_unpad_heads(
+    Attended,
+    Out,
+    att_row_stride,
+    out_row_stride,
+    HEAD_DIM: tl.constexpr,
+    PADDED_HEAD_DIM: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+    d = tl.arange(0, HEAD_DIM)
+    val = tl.load(Attended + row * att_row_stride + h * PADDED_HEAD_DIM + d)
+    tl.store(Out + row * out_row_stride + h * HEAD_DIM + d, val)
+
+
+@triton.jit
+def _draft_context_layer_write(
+    KV,
+    KNorm,
+    Pos,
+    Starts,
+    Requests,
+    StateRows,
+    Counts,
+    Inv,
+    KeyCache,
+    ValCache,
+    kv_stride,
+    layer_offset,
+    kv_half_offset,
+    k_row_stride,
+    k_pos_stride,
+    k_head_stride,
+    v_row_stride,
+    v_pos_stride,
+    v_head_stride,
+    eps,
+    WINDOW: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    kh = tl.program_id(1).to(tl.int64)
+    pos = tl.load(Pos + row).to(tl.int64)
+    req = tl.load(Requests + row).to(tl.int64)
+    start = tl.load(Starts + req).to(tl.int64)
+    cnt = tl.load(Counts + req).to(tl.int64)
+    offset = pos - start
+    min_off = tl.maximum(cnt - WINDOW, 0)
+    live = (pos >= 0) & (offset < cnt) & (offset >= min_off)
+    if live:
+        state_row = tl.load(StateRows + req).to(tl.int64)
+        slot_pos = ((pos % WINDOW) + WINDOW) % WINDOW
+        half: tl.constexpr = HEAD_DIM // 2
+        j = tl.arange(0, half)
+        k_src = KV + row * kv_stride + layer_offset + kh * HEAD_DIM
+        x_l = tl.load(k_src + j).to(tl.float32)
+        x_r = tl.load(k_src + half + j).to(tl.float32)
+        var = (tl.sum(x_l * x_l) + tl.sum(x_r * x_r)) * (1.0 / HEAD_DIM)
+        rstd = libdevice.rsqrt(var + eps)
+        w_l = tl.load(KNorm + j).to(tl.float32)
+        w_r = tl.load(KNorm + half + j).to(tl.float32)
+        n_l = (w_l * (x_l * rstd).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+        n_r = (w_r * (x_r * rstd).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
+        angles = pos.to(tl.float32) * tl.load(Inv + j).to(tl.float32)
+        c = libdevice.cos(angles).to(tl.bfloat16).to(tl.float32)
+        s = libdevice.sin(angles).to(tl.bfloat16).to(tl.float32)
+        rot_l = _bf16_rot_pair(n_l.to(tl.float32), c, -n_r.to(tl.float32), s)
+        rot_r = _bf16_rot_pair(n_r.to(tl.float32), c, n_l.to(tl.float32), s)
+        k_dst = KeyCache + state_row * k_row_stride + slot_pos * k_pos_stride + kh * k_head_stride
+        tl.store(k_dst + j, rot_l)
+        tl.store(k_dst + half + j, rot_r)
+        v_src = KV + row * kv_stride + layer_offset + kv_half_offset + kh * HEAD_DIM
+        v_dst = ValCache + state_row * v_row_stride + slot_pos * v_pos_stride + kh * v_head_stride
+        tl.store(v_dst + j, tl.load(v_src + j))
+        tl.store(v_dst + half + j, tl.load(v_src + half + j))
 
 
 class PreparedContext:
@@ -93,6 +362,7 @@ class PreparedContext:
         self.window, self.eps = d.window, eps
         tokens, device = auxiliary.shape[0], auxiliary.device
         _, kv_heads = local_heads(config, weights.shard)
+        self.kv_heads, self.head_dim = kv_heads, d.head_dim
         hidden = config.hidden
 
         # Prefill and round graphs run serially, so every capacity shares the largest one's storage.
@@ -110,28 +380,56 @@ class PreparedContext:
         self.gather = PreparedChunkedAllGather(self.local, self.projected, runtime=runtime, coordinator=coordinator,
                                         session=session, name=name + ".gather")
         self.hidden_norm = draft.hidden_norm
-        self.kv = buffer("kv", draft.context_kv.shape[0])
-        self.project_kv = UnquantizedProjection(self.normalized, draft.context_kv, self.kv,
-                                                session=session, name=name + ".kv")
+        kv_out_features = 2 * len(draft.layers) * kv_heads * d.head_dim
+        self.kv = buffer("kv", kv_out_features)
+        self.project_kv = projection(self.normalized, draft.context_kv, self.kv,
+                                     session=session, name=name + ".kv", workspace=workspace)
         self.key = buffer("key", kv_heads, d.head_dim)
         self.value = buffer("value", kv_heads, d.head_dim)
         self.slots = torch.full((tokens,), -1, dtype=torch.int64, device=device)
         self.inverse = inverse_frequencies(config, device)
+        self.fused_stages = []
         self.stages = []
         for index, layer in enumerate(draft.layers):
-            writer = PreparedPagedKVWriter(self.key, self.value, pool.reserved_region(f"draft{index}.key"),
-                pool.reserved_region(f"draft{index}.value"), self.slots, session=session, name=f"{name}.{index}.write")
-            self.stages.append((canonical_norm(layer.key_norm, eps), writer))
+            k_cache = pool.reserved_region(f"draft{index}.key")
+            v_cache = pool.reserved_region(f"draft{index}.value")
+            if (d.head_dim == 64 and k_cache.dtype == torch.bfloat16 and v_cache.dtype == torch.bfloat16
+                    and k_cache.ndim == 4 and v_cache.ndim == 4
+                    and k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1):
+                self.fused_stages.append((layer.key_norm, k_cache, v_cache))
+            else:
+                writer = PreparedPagedKVWriter(self.key, self.value, k_cache, v_cache,
+                    self.slots, session=session, name=f"{name}.{index}.write")
+                self.stages.append((canonical_norm(layer.key_norm, eps), writer))
+        self.use_fused_context = len(self.fused_stages) == len(draft.layers) and len(draft.layers) > 0
+        if not self.use_fused_context and self.fused_stages:
+            self.fused_stages = []
+            self.stages = []
+            for index, layer in enumerate(draft.layers):
+                writer = PreparedPagedKVWriter(self.key, self.value, pool.reserved_region(f"draft{index}.key"),
+                    pool.reserved_region(f"draft{index}.value"), self.slots, session=session, name=f"{name}.{index}.write")
+                self.stages.append((canonical_norm(layer.key_norm, eps), writer))
 
     def __call__(self, auxiliary, counts):
         m = self.metadata
+        self.gather(self.project(auxiliary))
+        rms_norm_columns(self.projected, self.hidden_norm, self.normalized, self.eps)
+        self.project_kv(self.normalized)
+        if self.use_fused_context and self.kv.dtype == torch.bfloat16 and self.kv.is_contiguous():
+            half = self.kv_heads * self.head_dim
+            layer_width = 2 * half
+            for index, (k_norm, k_cache, v_cache) in enumerate(self.fused_stages):
+                torch.library.wrap_triton(_draft_context_layer_write)[(self.kv.shape[0], self.kv_heads)](
+                    self.kv, k_norm, m.positions, m.starts, m.requests, m.state_rows, counts, self.inverse,
+                    k_cache, v_cache, self.kv.stride(0), index * layer_width, half,
+                    k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+                    v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+                    float(self.eps), WINDOW=self.window, HEAD_DIM=self.head_dim, num_warps=1)
+            return
         offset = m.positions - m.starts[m.requests]
         count = counts[m.requests]
         live = (m.positions >= 0) & (offset < count) & (offset >= (count - self.window).clamp_min(0))
         self.slots.copy_(torch.where(live, m.state_rows[m.requests] * self.window + m.positions % self.window, -1))
-        self.gather(self.project(auxiliary))
-        rms_norm_columns(self.projected, self.hidden_norm, self.normalized, self.eps)
-        self.project_kv(self.normalized)
         chunks = self.kv.view(self.kv.shape[0], len(self.stages), 2, -1)
         for index, (norm, writer) in enumerate(self.stages):
             self.key.copy_(rotate(norm(chunks[:, index, 0].view_as(self.key)), m.positions, self.inverse))
@@ -171,10 +469,12 @@ class DraftScratch:
         def zeros(*shape):
             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
         hidden = config.hidden
+        attended = zeros(tokens, heads, PADDED_HEAD)
+        heads_output = attended.view(tokens, heads * d.head_dim) if PADDED_HEAD == d.head_dim else zeros(tokens, heads * d.head_dim)
         return cls(zeros(tokens, padded_width(hidden, shard.world_size, 64)), zeros(tokens, hidden),
             zeros(tokens, (heads + 2 * kv_heads) * d.head_dim), zeros(tokens, heads, PADDED_HEAD),
             zeros(tokens, kv_heads, d.head_dim), zeros(tokens, kv_heads, d.head_dim),
-            zeros(tokens, heads, PADDED_HEAD), zeros(tokens, heads * d.head_dim), zeros(tokens, hidden),
+            attended, heads_output, zeros(tokens, hidden),
             zeros(tokens, hidden),
             zeros(pages, 128, kv_heads, PADDED_HEAD), zeros(pages, 128, kv_heads, PADDED_HEAD),
             MLPScratch.allocate(tokens, hidden, padded_width(d.text["intermediate_size"], shard.world_size, 32), device),
@@ -198,8 +498,10 @@ class DraftAttention(torch.nn.Module):
         super().__init__()
         self.scratch, self.metadata = scratch, metadata
         d, eps = config.draft, config.draft.text["rms_norm_eps"]
-        self.qkv = UnquantizedProjection(scratch.embedding, weights.qkv, scratch.qkv, session=session,
-                                         name=name + ".qkv")
+        self.eps = eps
+        self.qkv = projection(scratch.embedding, weights.qkv, scratch.qkv, session=session,
+                              name=name + ".qkv", workspace=workspace)
+        self.q_norm_weight, self.k_norm_weight = weights.query_norm, weights.key_norm
         self.q_norm, self.k_norm = canonical_norm(weights.query_norm, eps), canonical_norm(weights.key_norm, eps)
         self.inverse = inverse_frequencies(config, scratch.embedding.device)
         self.key_cache, self.value_cache = (pool.reserved_region(f"draft{index}.{kind}") for kind in ("key", "value"))
@@ -222,9 +524,40 @@ class DraftAttention(torch.nn.Module):
     def forward(self, hidden_states, **kwargs):
         s, m = self.scratch, self.metadata
         width = self.head_dim
-        q, k, v = self.qkv(hidden_states).split((s.query.shape[1] * width, s.key[0].numel(), s.value[0].numel()), -1)
+        q_heads, kv_heads = s.query.shape[1], s.key.shape[1]
+        q_width, kv_width = q_heads * width, kv_heads * width
+        qkv = self.qkv(hidden_states)
+        if (width == 64 and PADDED_HEAD in (64, 128) and hidden_states.dtype == torch.bfloat16
+                and qkv.is_contiguous() and self.key_cache.dtype == torch.bfloat16
+                and self.value_cache.dtype == torch.bfloat16
+                and self.key_cache.stride(-1) == 1 and self.value_cache.stride(-1) == 1):
+            tokens = qkv.shape[0]
+            rows = m.starts.numel()
+            capacity = self.key.shape[0] * self.key.shape[1] // rows
+            torch.library.wrap_triton(_draft_qkv_prep)[(tokens, q_heads + kv_heads)](
+                qkv, self.q_norm_weight, self.k_norm_weight, m.positions, self.inverse, s.query, s.key,
+                qkv.stride(0), s.query.stride(0), s.key.stride(0),
+                float(self.eps), float(self.query_scale),
+                Q_HEADS=q_heads, HEAD_DIM=width, PADDED_HEAD_DIM=PADDED_HEAD, num_warps=1)
+            pos_block = 16
+            torch.library.wrap_triton(_draft_stage_kv_windows)[(rows, triton.cdiv(capacity, pos_block))](
+                self.key_cache, self.value_cache, s.key, qkv, m.starts, m.lengths, m.state_rows, m.query_start_loc,
+                self.key, self.value, self.lengths,
+                self.key_cache.stride(0), self.key_cache.stride(1), self.key_cache.stride(2),
+                self.value_cache.stride(0), self.value_cache.stride(1), self.value_cache.stride(2),
+                s.key.stride(0), qkv.stride(0), q_width + kv_width,
+                TOKENS=tokens, WINDOW=self.window, CAPACITY=capacity, KV_HEADS=kv_heads,
+                HEAD_DIM=width, PADDED_HEAD_DIM=PADDED_HEAD, POS_BLOCK=pos_block, num_warps=2)
+            self.attention()
+            if PADDED_HEAD != width:
+                torch.library.wrap_triton(_draft_unpad_heads)[(tokens, q_heads)](
+                    s.attended, s.heads_output, s.attended.stride(0), s.heads_output.stride(0),
+                    HEAD_DIM=width, PADDED_HEAD_DIM=PADDED_HEAD, num_warps=2)
+            return self.reduce(self.output(s.heads_output)), None
+        q, k, v = qkv.split((q_width, kv_width, kv_width), -1)
         query = self.q_norm(q.view(q.shape[0], -1, width))
-        s.query[..., :width].copy_(rotate(query, m.positions, self.inverse) * self.query_scale)
+        rotated_q = rotate(query, m.positions, self.inverse)
+        s.query[..., :width].copy_(rotated_q if PADDED_HEAD == width else rotated_q * self.query_scale)
         s.key.copy_(rotate(self.k_norm(k.view_as(s.key)), m.positions, self.inverse))
         s.value.copy_(v.view_as(s.value))
         # Padding columns of the staged windows stay zero.
@@ -232,7 +565,8 @@ class DraftAttention(torch.nn.Module):
         stage_windows(self.value_cache, s.value, self.value[..., :width], m)
         self.lengths.copy_(m.starts.clamp(max=self.window).int() + m.lengths)
         self.attention()
-        s.heads_output.view(-1, s.query.shape[1], width).copy_(s.attended[..., :width])
+        if PADDED_HEAD != width:
+            s.heads_output.view(-1, q_heads, width).copy_(s.attended[..., :width])
         return self.reduce(self.output(s.heads_output)), None
 
 
@@ -253,7 +587,7 @@ class PreparedDraft:
     """Project and gather draft logits for sampled proposals."""
 
     def __init__(self, weights, scratch, metadata, pool, *, block, runtime, vocabulary_runtime, embedding_runtime,
-                 coordinator, session, name, workspace, latent_runtimes=(), context=None):
+                 coordinator, session, name, workspace, latent_runtimes=(), context=None, gather_rows=None):
         self.weights, self.scratch, self.metadata = weights, scratch, metadata
         config, draft = weights.config, weights.draft
         eps = config.draft.text["rms_norm_eps"]
@@ -276,13 +610,16 @@ class PreparedDraft:
                 workspace=workspace, **attention_options)
             layer.mlp = DraftMLP(layer_weights.mlp, scratch, runtime=runtime, coordinator=coordinator,
                                  session=session, name=f"{name}.layer{index}.mlp", workspace=workspace)
-            layer.input_layernorm = canonical_norm(layer_weights.input_norm, eps)
-            layer.post_attention_layernorm = canonical_norm(layer_weights.post_attention_norm, eps)
+            layer.input_layernorm = _FastRMSNorm(layer_weights.input_norm, eps).eval()
+            layer.post_attention_layernorm = _FastRMSNorm(layer_weights.post_attention_norm, eps).eval()
             self.layers.append(layer.eval())
-        self.norm = canonical_norm(draft.norm, eps)
+        self.norm = _FastRMSNorm(draft.norm, eps).eval()
         head = weights.head if draft.head is None else draft.head
-        self.head = PreparedVocabularyProjection(scratch.hidden, head, scratch.local_logits, scratch.logits,
-            runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head")
+        self.head_logits = scratch.logits if gather_rows is None else scratch.logits[:gather_rows]
+        self.head_per_lane = self.head_logits.shape[0] // metadata.lengths.numel()
+        self.head = PreparedVocabularyProjection(scratch.hidden, head, scratch.local_logits, self.head_logits,
+            runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
+            workspace=workspace)
 
     def __call__(self):
         hidden = self.embedding.gather(self.embedding.lookup())
@@ -293,28 +630,42 @@ class PreparedDraft:
 
 
 class PreparedMarkov:
-    """Gather the preceding token's FP32 transition bias across vocabulary shards."""
+    """Compute FP32 transition logits and gather them when the head is vocabulary-sharded."""
 
     def __init__(self, weights, tokens, *, runtime, coordinator, session, name):
         from ignition.components.embedding import PreparedEmbedding
+        from ignition.components.markov_sampling import (
+            PreparedRowScaledFP8MarkovEmbedding,
+            PreparedRowScaledFP8MarkovProjection,
+            RowScaledFP8MarkovWeight,
+        )
 
         rows, device = tokens.numel(), tokens.device
         draft, vocabulary = weights.draft, weights.config.vocabulary
+        columns = vocabulary if runtime is None else padded_width(vocabulary, weights.shard.world_size, 64)
         self.embedding = torch.zeros((rows, weights.config.draft.markov_rank), dtype=torch.bfloat16, device=device)
-        self.local = torch.zeros((rows, padded_width(vocabulary, weights.shard.world_size, 64)),
-                                 dtype=torch.float32, device=device)
-        self.logits = torch.zeros((rows, vocabulary), dtype=torch.float32, device=device)
-        self.embed = PreparedEmbedding(draft.markov_embedding, tokens, self.embedding, session=session,
-                                       name=name + ".embed")
-        self.projection = UnquantizedProjection(self.embedding, draft.markov_head, self.local, session=session,
-                                                name=name + ".head")
-        # Gathering BF16 views transports the FP32 shards without conversion.
-        self.gather = PreparedChunkedAllGather(self.local.view(torch.bfloat16), self.logits.view(torch.bfloat16),
-            runtime=runtime, coordinator=coordinator, session=session, name=name + ".gather")
+        self.local = torch.zeros((rows, columns), dtype=torch.float32, device=device)
+        self.logits = self.local if runtime is None else torch.zeros((rows, vocabulary), dtype=torch.float32, device=device)
+        embed_type = (PreparedRowScaledFP8MarkovEmbedding
+                      if isinstance(draft.markov_embedding, RowScaledFP8MarkovWeight)
+                      else PreparedEmbedding)
+        self.embed = embed_type(draft.markov_embedding, tokens, self.embedding, session=session,
+                                name=name + ".embed")
+        projection_type = (PreparedRowScaledFP8MarkovProjection
+                           if isinstance(draft.markov_head, RowScaledFP8MarkovWeight)
+                           else UnquantizedProjection)
+        self.projection = projection_type(self.embedding, draft.markov_head, self.local, session=session,
+                                          name=name + ".head")
+        self.gather = None
+        if runtime is not None:
+            # Gathering BF16 views transports the FP32 shards without conversion.
+            self.gather = PreparedChunkedAllGather(self.local.view(torch.bfloat16), self.logits.view(torch.bfloat16),
+                runtime=runtime, coordinator=coordinator, session=session, name=name + ".gather")
 
     def __call__(self):
         self.projection(self.embed())
-        self.gather(self.local.view(torch.bfloat16))
+        if self.gather is not None:
+            self.gather(self.local.view(torch.bfloat16))
         return self.logits
 
 
@@ -349,6 +700,7 @@ class SpeculativePreparation:
         self.collectives = dict(runtime=collectives["runtime"], vocabulary_runtime=collectives["vocabulary_runtime"],
                                 coordinator=coordinator)
         self.markov_runtime = markov_runtime
+        self.block_proposal_broadcast = markov_runtime is None
         self.result_runtime = result_runtime
         self.draft_temperature = draft_temperature
         kda_layers = {i: w["attention"] for i, w in enumerate(weights.layers) if weights.config.layers[i] == "kda"}
@@ -365,6 +717,7 @@ class SpeculativePreparation:
         from .config import LatentDSparkConfig
 
         context_forward, scratch_type, context_options, draft_options = PreparedContext, DraftScratch, {}, {}
+        self.trim_draft_gather = not isinstance(weights.config.draft, LatentDSparkConfig)
         if isinstance(weights.config.draft, LatentDSparkConfig):
             from .latent_dspark import PreparedContext as context_forward, DraftScratch as scratch_type
 

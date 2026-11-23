@@ -39,8 +39,8 @@ for _container, _fields in (
       'a2_gscale', 'w2_fp4', 'w2_blockscale', 'w2_alphas')),
     ('b12x.moe.fused_moe.weights.PreparedExperts', ('_impl',)),
     ('b12x.moe._shared.kernels.w4a16.prepare.TrellisWeightState',
-     ('gate_suh', 'up_suh', 'intermediate_rotations', 'down_svh',
-      'fc1_pair_modes', 'fc2_pair_modes')),
+     ('gate_suh', 'up_suh', 'intermediate_rotations', 'intermediate_sign_table',
+      'intermediate_sign_patterns', 'down_svh', 'fc1_pair_modes', 'fc2_pair_modes')),
     # Shared Ignition weight containers: only these fields hold stored weights.
     ('ignition.components.weights.MLPWeights', ('gate_up', 'down')),
     ('ignition.components.weights.GroupedLinearWeights', ('parts',)),
@@ -783,8 +783,10 @@ class DirectWeightLoader:
                          intermediate_range=None, activation="silu"):
         """Prepare an EXL3 extent and return its experts and persistent Trellis side tables."""
         import torch
+        from b12x._lib.quant.lut_e4m3 import lut_e4m3_direct_table
         from b12x.moe import fused_moe as moe
         from b12x.moe.checkpoints.exl3 import read_exl3_layer, trellis_from_exl3
+        from ignition.preparation.tensor_metadata import record_numeric_tensor
 
         self._require_open()
         manifest = self.exl3_manifest
@@ -805,6 +807,8 @@ class DirectWeightLoader:
                 geometry=moe.MoEGeometry(num_experts=num_experts, hidden_size=hidden_size,
                     intermediate_size=last - first))
             prepared = moe.prepare_weights(plan=plan, weights=weights, device=self.device)
+            direct_lut = lut_e4m3_direct_table(self.device)
+            record_numeric_tensor(direct_lut)
         representation = prepared._impl.representation
         if representation is None or representation.value.trellis is None:
             raise ValueError("EXL3 preparation did not retain its Trellis scale tables")
