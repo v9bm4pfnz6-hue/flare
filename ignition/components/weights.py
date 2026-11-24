@@ -39,8 +39,8 @@ for _container, _fields in (
       'a2_gscale', 'w2_fp4', 'w2_blockscale', 'w2_alphas')),
     ('b12x.moe.fused_moe.weights.PreparedExperts', ('_impl',)),
     ('b12x.moe._shared.kernels.w4a16.prepare.TrellisWeightState',
-     ('gate_suh', 'up_suh', 'intermediate_rotations', 'intermediate_sign_table',
-      'intermediate_sign_patterns', 'down_svh', 'fc1_pair_modes', 'fc2_pair_modes')),
+     ('gate_suh', 'up_suh', 'intermediate_rotations', 'intermediate_rotations_packed',
+      'intermediate_sign_table', 'intermediate_sign_patterns', 'down_svh', 'fc1_pair_modes', 'fc2_pair_modes')),
     # Shared Ignition weight containers: only these fields hold stored weights.
     ('ignition.components.weights.MLPWeights', ('gate_up', 'down')),
     ('ignition.components.weights.GroupedLinearWeights', ('parts',)),
