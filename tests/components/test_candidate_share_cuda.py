@@ -72,11 +72,21 @@ def test_share_matches_merge_for_every_rank(rows):
                     all_scores[owner, row, slots] = values
             live = all_indices >= 0
             finite = live & (all_scores > -torch.inf)
+            # Match distributed_topk._pack_local_candidates: each rank packs live
+            # candidates in ascending local-index order so tie breaking is invariant
+            # to upstream indexer slot arrival order.
+            sort_keys = torch.where(live, all_indices, torch.iinfo(torch.int32).max)
+            order = sort_keys.argsort(dim=2, stable=True)
+            sorted_indices = all_indices.gather(2, order)
+            sorted_scores = all_scores.gather(2, order)
+            sorted_live = sorted_indices >= 0
             pairs = packed.view(rows, WORLD, TOPK, 2)
-            pairs[..., 0].copy_(torch.where(live, all_scores, -torch.inf).permute(1, 0, 2))
+            pairs[..., 0].copy_(torch.where(sorted_live, sorted_scores, -torch.inf).permute(1, 0, 2))
             ranks = torch.arange(WORLD, device=device, dtype=torch.int32)[:, None, None]
+            sorted_positions = sorted_indices * WORLD + ranks
             positions = all_indices * WORLD + ranks
-            pairs.view(torch.int32)[..., 1].copy_(torch.where(live, positions, -1).permute(1, 0, 2))
+            pairs.view(torch.int32)[..., 1].copy_(
+                torch.where(sorted_live, sorted_positions, -1).permute(1, 0, 2))
             gathered.view(rows, WORLD, TOPK).copy_(torch.where(finite, all_scores, -torch.inf).permute(1, 0, 2))
             merge.scratch.fill_(255)
             merged.fill_(-777)
@@ -97,5 +107,19 @@ def test_share_matches_merge_for_every_rank(rows):
                     kept = set(positions[owner, row][finite[owner, row]].tolist())
                     expected = sorted(int(value) for value in reference[row] if int(value) in kept)
                     assert sorted(int(value) for value in shared[row] if value >= 0) == expected, (kind, owner, row)
+                if kind in ("ties", "all-equal"):
+                    # Permuting upstream slot order must produce the exact same share.
+                    perm = torch.randperm(TOPK, device=device, generator=generator)
+                    indices.copy_(all_indices[owner][:, perm])
+                    scores.copy_(all_scores[owner][:, perm])
+                    share.scratch.fill_(255)
+                    shared.fill_(-777)
+                    graphs["share"].replay()
+                    torch.cuda.synchronize()
+                    for row in range(rows):
+                        kept = set(positions[owner, row][finite[owner, row]].tolist())
+                        expected = sorted(int(value) for value in reference[row] if int(value) in kept)
+                        assert sorted(int(value) for value in shared[row] if value >= 0) == expected, (
+                            "perm", kind, owner, row)
         for graph in graphs.values():
             graph.reset()

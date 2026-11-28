@@ -144,3 +144,14 @@ def test_case(kind, seed):
             own = sorted(int(value) for value in shares[rank, row] if value >= 0)
             assert own == [value for value in reference if value % WORLD == rank and value in finite], (row, rank)
             assert int((shares[rank, row] < -1).sum()) == 0, (row, rank)
+    if kind in ("ties", "all-equal"):
+        perm = torch.randperm(TOPK, generator=generator)
+        p_indices = indices[:, :, perm].contiguous()
+        p_scores = scores[:, :, perm].contiguous()
+        p_selected, p_shares = _pair_form(p_indices, p_scores), _score_form(p_indices, p_scores)
+        for row in range(ROWS):
+            assert sorted(int(v) for v in p_selected[row] if v >= 0) == sorted(
+                int(v) for v in selected[row] if v >= 0)
+            for rank in range(WORLD):
+                assert sorted(int(v) for v in p_shares[rank, row] if v >= 0) == sorted(
+                    int(v) for v in shares[rank, row] if v >= 0)

@@ -19,6 +19,27 @@ from .native_operator import native_contract, native_plan
 
 
 @triton.jit
+def _select_intra_rank_ties(equal, index, col, total, places, K: tl.constexpr):
+    """Break cutoff score ties within this rank by smallest local index.
+
+    When more than `places` local candidates tie at the global cutoff, pick the
+    `places` candidates with smallest `index`, making selection invariant to
+    upstream indexer CTA/slot arrival order (zero sort overhead otherwise).
+    """
+    eq_count = tl.sum(equal.to(tl.int32), 0)
+    if (total > K) & (places > 0) & (eq_count > places):
+        tie_sorted = tl.sort(tl.where(equal, index, 2147483647), descending=False)
+        tie_cutoff = tl.max(tl.where(col < places, tie_sorted, -1), 0)
+        lt_tie = equal & (index < tie_cutoff)
+        eq_tie = equal & (index == tie_cutoff)
+        tie_rem = places - tl.sum(lt_tie.to(tl.int32), 0)
+        chosen_tie = lt_tie | (eq_tie & (tl.cumsum(eq_tie.to(tl.int32), 0) <= tie_rem))
+    else:
+        chosen_tie = equal & (places > 0)
+    return chosen_tie
+
+
+@triton.jit
 def _select_share(TopValues, Keys, Indices, Scores, Rank, Output, row_stride,
                   K: tl.constexpr, WORLD: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0)
@@ -40,7 +61,8 @@ def _select_share(TopValues, Keys, Indices, Scores, Rank, Output, row_stride,
     valid = mask & (index >= 0) & (score > -float("inf"))
     equal = valid & (score == cutoff)
     places = K - greater - earlier
-    chosen = valid & ((total <= K) | (score > cutoff) | (equal & (tl.cumsum(equal.to(tl.int32), 0) <= places)))
+    chosen_tie = _select_intra_rank_ties(equal, index, col, total, places, K)
+    chosen = valid & ((total <= K) | (score > cutoff) | chosen_tie)
     tl.store(Output + row*K + col, tl.where(chosen, index*WORLD + rank, -1), mask=mask)
 
 
@@ -121,7 +143,8 @@ def _fused_select_share_and_records(Keys, Indices, Scores, Rank, Positions, Page
     valid = mask & (index >= 0) & (score > n_inf)
     equal = valid & (score == cutoff)
     places = K - greater - earlier
-    chosen = valid & ((total <= K) | (score > cutoff) | (equal & (tl.cumsum(equal.to(tl.int32), 0) <= places)))
+    chosen_tie = _select_intra_rank_ties(equal, index, col, total, places, K)
+    chosen = valid & ((total <= K) | (score > cutoff) | chosen_tie)
     position = tl.load(Positions + row * position_stride)
     logical = index.to(tl.int64) * WORLD + rank.to(tl.int64)
     live = chosen & (logical >= 0) & (logical <= position)
@@ -159,7 +182,8 @@ def _select_share_and_records(TopValues, Keys, Indices, Scores, Rank, Positions,
     valid = mask & (index >= 0) & (score > -float("inf"))
     equal = valid & (score == cutoff)
     places = K - greater - earlier
-    chosen = valid & ((total <= K) | (score > cutoff) | (equal & (tl.cumsum(equal.to(tl.int32), 0) <= places)))
+    chosen_tie = _select_intra_rank_ties(equal, index, col, total, places, K)
+    chosen = valid & ((total <= K) | (score > cutoff) | chosen_tie)
     position = tl.load(Positions + row*position_stride)
     logical = index.to(tl.int64) * WORLD + rank.to(tl.int64)
     live = chosen & (logical >= 0) & (logical <= position)
@@ -189,7 +213,7 @@ class Query:
 
 
 CONTRACT = native_contract(component_id="flare.candidate_share", query_type=Query,
-                           tactics=lambda q: (0,), semantic_version=1)
+                           tactics=lambda q: (0,), semantic_version=2)
 
 
 def _buffers(scratch, query):

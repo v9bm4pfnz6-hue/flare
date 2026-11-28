@@ -25,6 +25,9 @@ def _pack_candidates(Indices, Scores, Packed, Rank, row_stride,
                      TOPK: tl.constexpr, WORLD: tl.constexpr, BLOCK: tl.constexpr):
     # One packed slot pair per candidate: the score bits, and the global position bits of a
     # live candidate. Unavailable candidates carry -inf and -1, as the merge expects.
+    # When one block covers the full row (BLOCK >= TOPK), sort live candidates by ascending
+    # local index so downstream input-order tie breaking is invariant to upstream indexer
+    # slot arrival order and matches PreparedCandidateShare.
     row = tl.program_id(0)
     block = tl.program_id(1)
     rank = tl.load(Rank).to(tl.int32)
@@ -32,10 +35,23 @@ def _pack_candidates(Indices, Scores, Packed, Rank, row_stride,
     mask = columns < TOPK
     index = tl.load(Indices + row * row_stride + columns, mask=mask, other=-1)
     score = tl.load(Scores + row * row_stride + columns, mask=mask, other=0.0)
-    live = index >= 0
+    live = mask & (index >= 0)
     slot = Packed + row * (2 * row_stride) + 2 * columns
-    tl.store(slot, tl.where(live, score.to(tl.int32, bitcast=True), -8388608), mask=mask)
-    tl.store(slot + 1, tl.where(live, index * WORLD + rank, -1), mask=mask)
+    if BLOCK >= TOPK:
+        invalid_hi = tl.full((), 0xFFFFFFFF, tl.uint64)
+        key_hi = tl.where(live, index.to(tl.uint64), invalid_hi)
+        scr_bits = (tl.where(live, score.to(tl.int32, bitcast=True), -8388608)
+                    .to(tl.uint32, bitcast=True).to(tl.uint64))
+        packed = tl.sort((key_hi << 32) | scr_bits, descending=False)
+        sorted_hi = packed >> 32
+        sorted_live = sorted_hi != invalid_hi
+        sorted_idx = sorted_hi.to(tl.int32)
+        sorted_scr = (packed & invalid_hi).to(tl.uint32).to(tl.int32, bitcast=True)
+        tl.store(slot, tl.where(sorted_live, sorted_scr, -8388608), mask=mask)
+        tl.store(slot + 1, tl.where(sorted_live, sorted_idx * WORLD + rank, -1), mask=mask)
+    else:
+        tl.store(slot, tl.where(live, score.to(tl.int32, bitcast=True), -8388608), mask=mask)
+        tl.store(slot + 1, tl.where(live, index * WORLD + rank, -1), mask=mask)
 
 
 def _pack_local_candidates(indices, scores, local, rank, world):
@@ -53,9 +69,11 @@ def _pack_local_candidates(indices, scores, local, rank, world):
             or local.dtype != torch.float32 or local.shape != (rows, topk, 2)
             or local.stride() != (2 * topk, 2, 1)):
         raise ValueError("candidate packing requires matching contiguous int32/FP32 candidate rows")
-    _launch(_pack_candidates, (rows, triton.cdiv(topk, 1024)),
+    block = triton.next_power_of_2(topk) if topk <= 2048 else 1024
+    grid = (rows, 1) if block >= topk else (rows, triton.cdiv(topk, block))
+    _launch(_pack_candidates, grid,
             (indices, scores, local.view(torch.int32), rank, indices.stride(0)),
-            TOPK=topk, WORLD=world, BLOCK=1024, num_warps=4)
+            TOPK=topk, WORLD=world, BLOCK=block, num_warps=8 if block >= 1024 else 4)
 
 
 @triton.jit
